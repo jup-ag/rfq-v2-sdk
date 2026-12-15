@@ -14,10 +14,10 @@ pub struct ExclusivityReport {
 }
 
 impl ExclusivityReport {
-    /// Returns `true` if the pubkey is found in at least one fill instruction
-    /// and does **not** appear in any non-fill instruction.
+    /// Returns `true` if the pubkey is found in exactly one fill instruction
+    /// and does **not** appear in any non-fill instruction (on-chain guard 6005).
     pub fn is_exclusive(&self) -> bool {
-        !self.fill_instruction_indices.is_empty() && self.non_fill_instruction_indices.is_empty()
+        self.fill_instruction_indices.len() == 1 && self.non_fill_instruction_indices.is_empty()
     }
 }
 
@@ -31,6 +31,14 @@ impl std::fmt::Display for ExclusivityReport {
             )
         } else if self.fill_instruction_indices.is_empty() {
             write!(f, "✗ {} not found in any fill instruction", self.pubkey)
+        } else if self.fill_instruction_indices.len() > 1 {
+            write!(
+                f,
+                "✗ {} appears in {} fill instructions {:?}; exactly one is allowed",
+                self.pubkey,
+                self.fill_instruction_indices.len(),
+                self.fill_instruction_indices,
+            )
         } else {
             write!(
                 f,
@@ -41,8 +49,9 @@ impl std::fmt::Display for ExclusivityReport {
     }
 }
 
-/// Check whether a public key (base-58) appears exclusively in instructions
-/// that contain a `fill_exact_in`.
+/// Check whether a public key (base-58) appears exclusively in a single
+/// instruction that contains a `fill_exact_in`, once, inside its fill account block. Only the RFQ v2 program (direct)
+/// and the Jupiter program (embedded) instructions count as fills.
 ///
 /// This mirrors the on-chain `MakerAppearsInOtherInstruction` validation:
 /// the maker's token accounts must only be referenced by the fill instruction,
@@ -56,11 +65,13 @@ pub fn check_fill_exclusivity(message: &DecodedMessage, pubkey: &str) -> Exclusi
     let mut non_fill_indices = Vec::new();
 
     for ix in &message.instructions {
-        let referenced = ix.accounts.iter().any(|a| a.pubkey == pubkey);
-        if !referenced {
+        let mut matches = ix.accounts.iter().filter(|a| a.pubkey == pubkey);
+        let Some(first) = matches.next() else {
             continue;
-        }
-        if ix.fill.is_some() {
+        };
+        // Fill usage: exactly one occurrence, inside the labeled fill block.
+        let only_in_fill_block = matches.next().is_none() && first.label.is_some();
+        if ix.fill.is_some() && only_in_fill_block {
             fill_indices.push(ix.instruction_index);
         } else {
             non_fill_indices.push(ix.instruction_index);

@@ -39,6 +39,8 @@ Verify that specific public keys only appear in fill instructions (not in unrela
 decode-tx --tx <SIGNATURE> --check <PUBKEY1> --check <PUBKEY2>
 ```
 
+The normal output is printed first, then `decode-tx` exits with status 1 if any checked key is not exclusive to a single fill instruction.
+
 ### JSON output
 
 Use `--json` for machine-readable output instead of the default human-readable table:
@@ -60,5 +62,5 @@ decode-tx --tx <SIGNATURE> --rpc-url <URL> --check <PUBKEY> --json
 | `--base64 <DATA>` | Base-64 encoded Solana transaction to decode locally |
 | `--tx <SIGNATURE>` | Transaction signature to fetch from Solana RPC |
 | `--rpc-url <URL>` | Solana RPC URL (overrides `RPC_URL` env var) |
-| `--check <PUBKEY>` | Public key to check for fill-exclusivity (repeatable) |
+| `--check <PUBKEY>` | Public key to check for fill-exclusivity (repeatable); exit status 1 if any is not exclusive |
 | `--json` | Emit JSON output |

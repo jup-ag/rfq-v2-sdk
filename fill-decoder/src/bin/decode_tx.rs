@@ -31,6 +31,7 @@ struct Cli {
 
     /// Public key(s) to check for fill-exclusivity.
     /// May be repeated: --check <PK1> --check <PK2>
+    /// Exits with status 1 (after printing) if any key is not exclusive.
     #[arg(long = "check", value_name = "PUBKEY")]
     check_keys: Vec<String>,
 
@@ -102,7 +103,7 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("RPC returned HTTP {}", resp.status()));
@@ -111,7 +112,7 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
     let rpc_resp: rpc::Response<rpc::TransactionResult> = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse RPC response: {e}"))?;
+        .map_err(|e| format!("Failed to parse RPC response: {}", e.without_url()))?;
 
     if let Some(err) = rpc_resp.error {
         return Err(format!("RPC error ({}): {}", err.code, err.message));
@@ -149,7 +150,7 @@ async fn fetch_lookup_tables(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("RPC returned HTTP {}", resp.status()));
@@ -158,7 +159,7 @@ async fn fetch_lookup_tables(
     let rpc_resp: rpc::Response<rpc::AccountsResult> = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse RPC response: {e}"))?;
+        .map_err(|e| format!("Failed to parse RPC response: {}", e.without_url()))?;
 
     if let Some(err) = rpc_resp.error {
         return Err(format!("RPC error ({}): {}", err.code, err.message));
@@ -354,5 +355,23 @@ async fn main() {
                 println!("  {report}");
             }
         }
+    }
+
+    if exclusivity.iter().any(|r| !r.is_exclusive()) {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rpc_errors_do_not_leak_the_url() {
+        // Port 1 refuses the connection; the API key in the URL must not reach the error text.
+        let err = fetch_lookup_tables("http://127.0.0.1:1/?api-key=SECRET", &["x".to_string()])
+            .await
+            .unwrap_err();
+        assert!(!err.contains("SECRET"), "{err}");
     }
 }

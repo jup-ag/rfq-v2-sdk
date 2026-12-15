@@ -79,8 +79,12 @@ pub fn analyze_fill(ix: &FillExactInInstruction) -> crate::Result<FillAnalysis> 
                     .checked_mul(lot)
                     .ok_or_else(|| FillDecoderError::other("base_out overflow"))?;
                 remaining -= cost;
-                total_out += base_out;
-                total_lots += lots;
+                total_out = total_out
+                    .checked_add(base_out)
+                    .ok_or_else(|| FillDecoderError::other("total_out overflow"))?;
+                total_lots = total_lots
+                    .checked_add(lots)
+                    .ok_or_else(|| FillDecoderError::other("total_lots overflow"))?;
                 weighted_px_sum += level.px_ticks as u128 * lots as u128;
             }
             Side::Ask => {
@@ -94,8 +98,12 @@ pub fn analyze_fill(ix: &FillExactInInstruction) -> crate::Result<FillAnalysis> 
                     .checked_mul(price_per_lot)
                     .ok_or_else(|| FillDecoderError::other("quote_out overflow"))?;
                 remaining -= base_cost;
-                total_out += quote_out;
-                total_lots += lots;
+                total_out = total_out
+                    .checked_add(quote_out)
+                    .ok_or_else(|| FillDecoderError::other("total_out overflow"))?;
+                total_lots = total_lots
+                    .checked_add(lots)
+                    .ok_or_else(|| FillDecoderError::other("total_lots overflow"))?;
                 weighted_px_sum += level.px_ticks as u128 * lots as u128;
             }
         }
