@@ -9,6 +9,8 @@ from typing import Dict, Iterable
 
 import requests
 
+REQUEST_TIMEOUT_SECS = 5
+
 
 @dataclass
 class TokenPriceData:
@@ -40,7 +42,7 @@ class DatapiClient:
         url = f"{self._host}/v1/prices?ids={ids}"
 
         response = self._session.get(
-            url, headers={"accept": "application/json"}
+            url, headers={"accept": "application/json"}, timeout=REQUEST_TIMEOUT_SECS
         )
         if response.status_code != 200:
             raise RuntimeError(
@@ -57,10 +59,6 @@ class DatapiClient:
             )
             for token, data in body.items()
         }
-
-    def fetch_price(self, token_id: str) -> DatapiResponse:
-        """Fetch the price for a single token."""
-        return self.fetch_prices([token_id])
 
 
 __all__ = ["DatapiClient", "DatapiResponse", "TokenPriceData"]

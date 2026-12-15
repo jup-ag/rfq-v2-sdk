@@ -1,7 +1,7 @@
 """Generated protobuf code for Jupiter RFQ gRPC service.
 
 The two generated modules ``market_maker_pb2`` and ``market_maker_pb2_grpc``
-are produced from ``../../protos/market_maker.proto`` at build time and are
+are produced from the repo's ``protos/market_maker.proto`` at build time and are
 intentionally **not** committed to the repository. They are regenerated:
 
 * automatically by ``pip install`` (via ``setup.py`` ``build_py`` hook), or
@@ -9,7 +9,7 @@ intentionally **not** committed to the repository. They are regenerated:
 
 This package exists to turn a missing-stubs ``ModuleNotFoundError`` into an
 actionable one. Import the names themselves from the generated modules, e.g.
-``from protos.market_maker_pb2 import MarketMakerQuote`` — importing either
+``from rfq_sdk.protos.market_maker_pb2 import MarketMakerQuote`` — importing either
 submodule runs this guard first.
 """
 

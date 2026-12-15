@@ -3,7 +3,7 @@
 All packaging metadata lives in ``pyproject.toml``; this file exists only to
 regenerate the protobuf stubs at build time.
 
-The Python protobuf stubs (``src/protos/market_maker_pb2*.py``) are not
+The Python protobuf stubs (``src/rfq_sdk/protos/market_maker_pb2*.py``) are not
 checked into git — see ``.gitignore``. They are produced from
 ``../protos/market_maker.proto`` and need to be generated before importing
 the SDK.
@@ -48,12 +48,12 @@ def _try_generate_protos() -> None:
     sibling directory) this regenerates the stubs every build. For an
     isolated PEP 517 build the parent directory is **not** copied into the
     build sandbox — in that case we leave whatever stubs are already present
-    in ``src/protos/`` alone and let the import-time check in
-    ``protos/__init__.py`` give the user a clear error.
+    in ``src/rfq_sdk/protos/`` alone and let the import-time check in
+    ``rfq_sdk/protos/__init__.py`` give the user a clear error.
     """
     here = Path(__file__).resolve().parent
     proto_file = here.parent / "protos" / "market_maker.proto"
-    stubs_present = (here / "src" / "protos" / "market_maker_pb2.py").exists()
+    stubs_present = (here / "src" / "rfq_sdk" / "protos" / "market_maker_pb2.py").exists()
 
     if not proto_file.is_file():
         if not stubs_present:

@@ -7,7 +7,7 @@ directly and chain setters, ending in :meth:`~MarketMakerQuoteBuilder.build`.
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from protos.market_maker_pb2 import (
+from .protos.market_maker_pb2 import (
     Cluster,
     MarketMakerQuote,
     PriceLevel,
@@ -148,17 +148,18 @@ class MarketMakerQuoteBuilder:
             raise ValidationError("maker_address is required")
         if self._lot_size_base is None:
             raise ValidationError("lot_size_base is required")
+        if self._sequence_number is None:
+            raise ValidationError("sequence_number is required")
 
         timestamp = (
             self._timestamp
             if self._timestamp is not None
             else int(datetime.now(timezone.utc).timestamp() * 1_000_000)
         )
-        sequence_number = self._sequence_number if self._sequence_number is not None else 1
 
         return MarketMakerQuote(
             timestamp=timestamp,
-            sequence_number=sequence_number,
+            sequence_number=self._sequence_number,
             quote_expiry_time=self._quote_expiry_time,
             maker_id=self._maker_id,
             maker_address=self._maker_address,

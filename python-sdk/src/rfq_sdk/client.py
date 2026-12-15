@@ -10,7 +10,7 @@ from typing import List, Optional, Tuple
 
 import grpc
 
-from protos.market_maker_pb2 import (
+from .protos.market_maker_pb2 import (
     GetAllOrderbooksRequest,
     GetAllOrderbooksResponse,
     GetQuotesRequest,
@@ -18,7 +18,7 @@ from protos.market_maker_pb2 import (
     SequenceNumberRequest,
     TokenPair,
 )
-from protos.market_maker_pb2_grpc import MarketMakerIngestionServiceStub
+from .protos.market_maker_pb2_grpc import MarketMakerIngestionServiceStub
 
 from .error import (
     ConfigurationError,
@@ -31,7 +31,7 @@ from .streaming import (
     StreamHandle,
     SwapStreamHandle,
 )
-from .types import ClientConfig
+from .types import DEFAULT_TIMEOUT_SECS, ClientConfig
 
 logger = logging.getLogger(__name__)
 
@@ -200,7 +200,7 @@ class MarketMakerClient:
 
         try:
             response = await stub.GetLastSequenceNumber(
-                request, metadata=self._metadata()
+                request, metadata=self._metadata(), timeout=DEFAULT_TIMEOUT_SECS
             )
         except grpc.RpcError as rpc_err:
             raise GrpcError(rpc_err) from rpc_err
@@ -231,7 +231,9 @@ class MarketMakerClient:
         request = GetQuotesRequest(token_pair=token_pair, auth_token=token)
 
         try:
-            response = await stub.GetQuotes(request, metadata=self._metadata())
+            response = await stub.GetQuotes(
+                request, metadata=self._metadata(), timeout=DEFAULT_TIMEOUT_SECS
+            )
         except grpc.RpcError as rpc_err:
             raise GrpcError(rpc_err) from rpc_err
 
@@ -251,7 +253,7 @@ class MarketMakerClient:
 
         try:
             response = await stub.GetAllOrderbooks(
-                request, metadata=self._metadata()
+                request, metadata=self._metadata(), timeout=DEFAULT_TIMEOUT_SECS
             )
         except grpc.RpcError as rpc_err:
             raise GrpcError(rpc_err) from rpc_err

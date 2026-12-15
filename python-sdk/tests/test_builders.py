@@ -157,3 +157,16 @@ def test_from_quote_round_trip():
     assert rebuilt.timestamp == original.timestamp
     assert rebuilt.maker_id == original.maker_id
     assert rebuilt.bid_levels[0].price == 100
+
+
+def test_missing_sequence_number_raises():
+    with pytest.raises(ValidationError, match="sequence_number is required"):
+        (
+            MarketMakerQuoteBuilder()
+            .maker_id("m")
+            .sol_usdc_pair()
+            .maker_address("a")
+            .lot_size_base(1)
+            .bid_level(1, 1)
+            .build()
+        )
