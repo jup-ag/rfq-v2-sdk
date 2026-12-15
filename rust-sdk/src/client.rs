@@ -460,6 +460,7 @@ mod tests {
             .maker_id("test-maker")
             .sol_usdc_pair()
             .maker_address("11111111111111111111111111111111".to_string())
+            .sequence_number(1)
             .lot_size_base(1000)
             .bid_level(1_000_000_000, 150_000_000)
             .build()

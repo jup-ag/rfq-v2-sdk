@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::error::Error;
+use std::time::Duration;
 
 #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,11 +20,13 @@ pub struct DatapiClient {
 }
 
 impl DatapiClient {
-    pub fn new(url: &str) -> Self {
-        Self {
-            client: reqwest::Client::new(),
+    pub fn new(url: &str) -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()?,
             host: url.to_string(),
-        }
+        })
     }
 
     pub async fn fetch_prices(
