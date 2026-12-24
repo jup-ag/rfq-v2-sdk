@@ -115,6 +115,14 @@ async def test_client_context_manager(mock_server):
         assert len(resp.quotes) == 1
 
 
+@pytest.mark.asyncio
+async def test_endpoint_with_trailing_slash_connects(mock_server):
+    """A URL copied with its trailing slash must not end up in the host name."""
+    async with await MarketMakerClient.connect(mock_server + "/") as client:
+        resp = await client.get_quotes(TokenPairHelper.sol_usdc(), "test-token")
+        assert len(resp.quotes) == 1
+
+
 class _DeadlineRecorder(MarketMakerIngestionServiceServicer):
     """Records the deadline each unary call arrived with."""
 

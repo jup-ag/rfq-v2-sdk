@@ -100,6 +100,7 @@ class MarketMakerClient:
         endpoint = self.config.endpoint
         if not endpoint:
             raise ConfigurationError("Invalid endpoint: empty")
+        endpoint = endpoint.rstrip("/")  # otherwise the slash becomes part of the host name
 
         try:
             if endpoint.startswith("https://"):
