@@ -1,7 +1,7 @@
 //! Constants, detection, and low-level decoding for `fill_exact_in` instructions.
 
 use crate::error::FillDecoderError;
-use crate::types::{FillAccounts, FillExactInInstruction};
+use crate::types::FillExactInInstruction;
 
 /// Base-58 encoded RFQ v2 program ID.
 pub const RFQ_V2_PROGRAM_ID: &str = "fd3nMFYTQjX1yr5ER8u7tPdHJB7qt8RpDpNtLQX2Br5";
@@ -54,32 +54,4 @@ pub fn decode_fill_instruction(data: &[u8]) -> crate::Result<FillExactInInstruct
     }
     borsh::from_slice::<FillExactInInstruction>(&data[8..])
         .map_err(|e| FillDecoderError::other(format!("borsh deserialization failed: {e}")))
-}
-
-/// Map the instruction's account keys (in order) to named [`FillAccounts`].
-///
-/// `account_keys` must contain at least [`FILL_EXACT_IN_ACCOUNT_COUNT`] entries.
-pub fn decode_fill_accounts(account_keys: &[[u8; 32]]) -> crate::Result<FillAccounts> {
-    if account_keys.len() < FILL_EXACT_IN_ACCOUNT_COUNT {
-        return Err(FillDecoderError::validation(format!(
-            "expected at least {} account keys, got {}",
-            FILL_EXACT_IN_ACCOUNT_COUNT,
-            account_keys.len()
-        )));
-    }
-
-    // The length check above guarantees indices 0..=10.
-    Ok(FillAccounts {
-        user: account_keys[0],
-        fill_authority: account_keys[1],
-        user_base_token_account: account_keys[2],
-        user_quote_token_account: account_keys[3],
-        maker_base_token_account: account_keys[4],
-        maker_quote_token_account: account_keys[5],
-        base_mint: account_keys[6],
-        quote_mint: account_keys[7],
-        base_token_program: account_keys[8],
-        quote_token_program: account_keys[9],
-        instructions_sysvar: account_keys[10],
-    })
 }

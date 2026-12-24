@@ -18,10 +18,6 @@ struct Cli {
     #[arg(long, group = "input")]
     base64: Option<String>,
 
-    /// Hidden backward-compatible alias for --base64.
-    #[arg(long, group = "input", hide = true)]
-    message_hash: Option<String>,
-
     /// Transaction signature to fetch from Solana RPC and decode.
     /// Requires the RPC_URL environment variable or --rpc-url.
     #[arg(long, group = "input")]
@@ -189,7 +185,7 @@ async fn request_lookup_tables(
         .ok_or_else(|| "RPC returned null result for getMultipleAccounts".to_string())?;
 
     let mut map = fill_decoder::LookupTableMap::new();
-    for (addr, info) in addresses.iter().zip(result.value.into_iter()) {
+    for (addr, info) in addresses.iter().zip(result.value) {
         let Some(info) = info else { continue };
         let raw = match STANDARD.decode(&info.data.0) {
             Ok(b) => b,
@@ -309,7 +305,7 @@ fn tx_to_json(
 async fn main() {
     let cli = Cli::parse();
 
-    let b64 = if let Some(b64) = cli.base64.or(cli.message_hash) {
+    let b64 = if let Some(b64) = cli.base64 {
         b64
     } else if let Some(sig) = cli.tx {
         let rpc_url = cli.rpc_url.as_deref().unwrap_or_else(|| {
@@ -356,12 +352,11 @@ async fn main() {
         }
     }
 
-    let exclusivity: Vec<fill_decoder::ExclusivityReport> = if !cli.check_keys.is_empty() {
-        let keys: Vec<&str> = cli.check_keys.iter().map(|s| s.as_str()).collect();
-        fill_decoder::check_fill_exclusivity_multi(&tx.message, &keys)
-    } else {
-        Vec::new()
-    };
+    let exclusivity: Vec<fill_decoder::ExclusivityReport> = cli
+        .check_keys
+        .iter()
+        .map(|key| fill_decoder::check_fill_exclusivity(&tx.message, key))
+        .collect();
 
     if cli.json {
         let json = tx_to_json(&tx, &exclusivity);
