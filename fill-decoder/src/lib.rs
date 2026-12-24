@@ -393,8 +393,10 @@ mod tests {
 
     #[test]
     fn test_unparseable_route_plan_yields_no_fill() {
-        let tx = decode_transaction_base64(REAL_TX5_BASE64).unwrap();
-        assert!(tx.message.instructions.iter().all(|ix| ix.fill.is_none()));
+        let unknown_step = vec![255u8, 0x10, 0x27, 1, 2]; // no step type has number 255
+        let data = route_v2_data(&[rfq_route_step(), unknown_step], &[]);
+        let tx = decode_jupiter_tx(rfq_block_accounts(), data);
+        assert!(tx.message.instructions[0].fill.is_none());
     }
 
     // ---- FillMints tests ----
@@ -575,15 +577,14 @@ mod tests {
     const REAL_TX5_BASE64: &str = "AnAjV0b0u7heGiPJNLiygSyqeHvahqWK0nlzB3TMRxJJVLOX9wxc4nKLaa5aYUV9YcDIy3pvTPLkvtPAQrr8PgwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAIBBRHX6YjW56lQwn+O17i7jjcjzC1eF63s8vP6w8CsNV9uBMOAvIYcfaKJKbntsRZhkmE5z6xpVI3UbVOSlAkYpnljMbgl6izdcZKG3L7tA0dDY1cE9t0qQ3lgLZbIED0jQNsyi8boMOin2qmKB+86DcC5AmP6yoMNUdE878Dp/eeeej/ze4cazHXK6oSe4+/WDNxWVmKTxr2GfhW5j7S3Sx0OTEn8xSw6B4UnG4+WeCMjbgEvhnAFj0oscjRbCk1IVqVczzWPqhgjcygxn73Kari1DZmRrL5t33MJg3E89BnKvHuLntEEYI0LF0BkR8R+qu33k4W2mmtaihzBna5tNajvuEu3dNr1R3TS8gwOeHtFxlE+X1aRiLlCabfFf4Xu6dvCkhdM+2kiT54U4225DhuscXLXJ66a2pXi7fir1acrx91ZL55tRxnYTx7WNVa7qyePbVB8wqdAssrLg9oEF+/F8Yfsh9H3Rcs6AzhKJqae2gyi0aoPQeQkFjd+kf9bXTEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAACeTUjwGeOKmNaN8QhVjkQuAyPqrOdqWbR2vIsdN/sy4EedVb8jHAbu50xW7OaBUH/bGy3qP0jlECsc2iVrwTjwbd9uHXZaGT2cvhRs7reawctIXtX1s3kTqM9YV+/wCpcaE+wD9JyP4GcMx1Xto/W7wWXcZkMd7JG5h6mbCJ+I4GDQAFAu94AwANAAkDAAAAAAAAAAAPBQIAIBAMCZPxe2T0hK52/w9GAAoFHiIQEA8dDw4AAQIKBgcgHhAQIygAKRoIChscGxwcECMlIQ8nECEmABcgJQIZCBgDBAkWJBEMExUSFAIFABAgECIjH2q7ZPrMMcSvFANjnwIAAAAAD2CgAgAAAAAAAAAAAAAEAAAAeAAsAAAAGXYVagAAAAABAAAAAAAAAICWmAAAAAAAAQAAAHMHDQAAAAAAMgAAAAAAAADqJQADaAAmAQACLwAAECcCA5oQJwMEEAMCAAABCQwCAAsMAgAAAPEQAAAAAAAABCm/lQcqT78E33F1k+c4vMwhJygVwkcagNn59VWw1IQlAAUAKAIXFVEeco22aHXe6ued3Jm1CXy2P74xNcI96BRXmWGT5tpVBY6PjZOLA5KRjMJRwDIR3Tbag/HLEdZxTPfqLWdCCyd0nco65bHdIoy/BCcoLzADMiYs1fUEn7nGinHgFz2Y1Gr0z2SQYAtcxgTamGgKyJ2kcBgD3d9EAkne";
 
     #[test]
-    #[ignore = "shortcut: route has a Swap variant the decoder does not know, so the fill is refused (fail closed); re-enable after adding that variant to the Swap enum in aggregator.rs"]
-    fn test_unknown_later_swap_variant_does_not_poison_rfq_leg() {
+    fn test_first_leg_of_a_route_with_two_later_pools() {
         let tx = decode_transaction_base64(REAL_TX5_BASE64).unwrap();
         let fill_ix = tx
             .message
             .instructions
             .iter()
             .find(|ix| ix.fill.is_some())
-            .expect("should still find the embedded RFQ leg despite unknown step 3 variant");
+            .expect("should find the embedded RFQ leg");
 
         let (fill, analysis) = fill_ix.fill.as_ref().unwrap();
 
@@ -610,7 +611,6 @@ mod tests {
     const REAL_TX6_BASE64: &str = "AlqMoKcVaT8PWWVIcc/4IKUPOW69+K+MkY2Uv6D7JlvDSUCanNL1hpXHyHpJMxkbodh+/kzjRnjVgRWe8Kz8yAsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAIBBg0GXGniedCvdfyCSnwJK0Ofs2JmBoQNlbtMERORE6wYC8OAvIYcfaKJKbntsRZhkmE5z6xpVI3UbVOSlAkYpnljXM81j6oYI3MoMZ+9ymq4tQ2Zkay+bd9zCYNxPPQZyrx7i57RBGCNCxdAZEfEfqrt95OFtpprWoocwZ2ubTWo745BueiehHmGANK0I7QeI6KB1PrgzpJYnnbwCocrdNFP9bH3ut15aIgB5AlyMk70KmcRATrjkYJUhy+FHSQVD5QOexMv32RdwGY100l7UhFIP6wbtEZJB8Sr4EhLbPWZvwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAAAJ5NSPAZ44qY1o3xCFWORC4DI+qs52pZtHa8ix03+zLvzRPaBBVZATz0rroahO1wI61P8hqEdH/zsFqzD6ggfDBHnVW/IxwG7udMVuzmgVB/2xst6j9I5RArHNola8E48G3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqdFqDUwK/qLHqBCBpQbV9uEciXPAiwNtHiDbubxSu8YHBggABQLQcQUACAAJA3kQBwAAAAAABwIABQwCAAAA6RI10QAAAAALBQUAGgwHCZPxe2T0hK52/wtFAAUEGhgMDAsXCw0eAA8FBhAOGh0cGx8MDAoeABUGBBQWHRghGx8MDAoJAAEFBAIDGhgMDB8eABMFBBESGhggGx8MDAoZartk+swxxK8U+fQV0QAAAABvPeQRAAAAADIAAgAAAAQAAACXAHMSAAGXABAnAQR4ASwAAACMeRVqAAAAAAEAAAAAAAAAgJaYAAAAAAABAAAAnRENAAAAAAAyAAAAAAAAAAIDAASXAJsRAAQMAwUAAAEJBCm/lQcqT78E33F1k+c4vMwhJygVwkcagNn59VWw1IQlASUEACgCFzHdwSMw/1NhB0GAQ4JsVDmT9kfqH79wtmLGV4ArowmxA2ajaQVoaqRnZbUOH7fEvxv51OIjUNwzr2F9cdBp6WMK3CKAhTB7GSlRA+rv8QHy3UDLjSWiR7/tOMfA+EoPNrP1tz3kWPHSsN0YqYH6sKkDEhcUARM=";
 
     #[test]
-    #[ignore = "shortcut: route has a Swap variant the decoder does not know, so the fill is refused (fail closed); re-enable after adding that variant to the Swap enum in aggregator.rs"]
     fn test_parallel_split_route_applies_bps_to_rfq_leg() {
         let tx = decode_transaction_base64(REAL_TX6_BASE64).unwrap();
         let fill_ix = tx
@@ -644,15 +644,14 @@ mod tests {
     const REAL_TX7_BASE64: &str = "As7wE/epjlX1pS0WGiEb91phmEM7qgPThY0WgbgT3iT5DPrG87Gpcxqmz/fZ2xQ4dv6/sFVChYrr0LIh3kGqUA8/pecuQWJ7iKWuqaOBcRyoIKoqA5uJlY+QImK4t2GeSaflDzctcft2c4IvLBlxpag17ZMWazMqz2JBGgd1SmoFgAIBBRDX6YjW56lQwn+O17i7jjcjzC1eF63s8vP6w8CsNV9uBMOAvIYcfaKJKbntsRZhkmE5z6xpVI3UbVOSlAkYpnljNaQ2AtK4l+IcRXn2ydERhF3PwkoQz4S+L5MCsM2x86oxuCXqLN1xkobcvu0DR0NjVwT23SpDeWAtlsgQPSNA20xJ/MUsOgeFJxuPlngjI24BL4ZwBY9KLHI0WwpNSFalXM81j6oYI3MoMZ+9ymq4tQ2Zkay+bd9zCYNxPPQZyryANBhCc5KMkz14UHkwZqhpHsA0BpmGCVHXQKwoAELYbXuLntEEYI0LF0BkR8R+qu33k4W2mmtaihzBna5tNajviPH/o6Lf5he9xONXMlGjIuP8roHlpFc5DmR1HACkZeKg80OHuuYEKqH5J9guy/ZYT5HW7JwaFFRk3GveYoXrV91ZL55tRxnYTx7WNVa7qyePbVB8wqdAssrLg9oEF+/FAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAAAnk1I8BnjipjWjfEIVY5ELgMj6qznalm0dryLHTf7MuBHnVW/IxwG7udMVuzmgVB/2xst6j9I5RArHNola8E48G3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqXptQ8QgmAoVIMbdzGNCR+m9pOUpyXDcQ8wSdDENjksvBgwABQIo6AgADAAJAwAAAAAAAAAADgUDACIPCwmT8Xtk9ISudv8ORAAECiMgDw8OHw4kAAASCwQKExQPIw8gEBEmFQsWGBcZBAMADyIPIyUnACgaBAMeGx0PCRwCBg4NAAEDCgUHIiAPDyUhc7tk+swxxK8Um4r3AQAAAAA0K/cBAAAAAAAAAAAAAAMAAAB0AcoPAAOSAgAAAAtGFwAABAAAAAAoBEYXAAJ4ASwAAACBgRVqAAAAAAEAAAAAAAAAgJaYAAAAAAABAAAATQkNAAAAAAAyAAAAAAAAABAnAgMPAwMAAAEJCwIACAwCAAAAEQ8AAAAAAAAEKb+VBypPvwTfcXWT5zi8zCEnKBXCRxqA2fn1VbDUhCUABAAoAhc32dQnS2zFLlchy1ks/hE9pmWD17IjlWmWM7Bf6Ogq+QU+P4+GiwIfOVEeco22aHXe6ued3Jm1CXy2P74xNcI96BRXmWGT5tpVBY6PjZOLApGMeS0YM07Po4EiEOOV4Ah6w0iCKUuQPkq5T3mRQbXSWb0F7bWz7rECsOw=";
 
     #[test]
-    #[ignore = "shortcut: route has a Swap variant the decoder does not know, so the fill is refused (fail closed); re-enable after adding that variant to the Swap enum in aggregator.rs"]
-    fn test_mid_chain_rfq_with_unknown_earlier_variant() {
+    fn test_mid_chain_rfq_after_a_newer_swap_type() {
         let tx = decode_transaction_base64(REAL_TX7_BASE64).unwrap();
         let fill_ix = tx
             .message
             .instructions
             .iter()
             .find(|ix| ix.fill.is_some())
-            .expect("should find the embedded RFQ leg via byte-scan despite unknown variant 146");
+            .expect("should find the embedded RFQ leg after a DynamicV2 step");
 
         let (fill, analysis) = fill_ix.fill.as_ref().unwrap();
 
@@ -958,6 +957,24 @@ mod tests {
     }
 
     #[test]
+    fn test_fill_for_an_account_of_jupiter_itself() {
+        // In shared-accounts routes the taker is an account of Jupiter's program, so its
+        // signature is not in the transaction.
+        let mut keys = jupiter_keys().to_vec();
+        keys.push([0x44; 32]);
+        let mut accounts = rfq_block_accounts();
+        accounts[1] = 12;
+        let shared_accounts_route_v2 = [209, 152, 83, 147, 124, 254, 216, 233, 1];
+        let route_v2 = route_v2_data(&[rfq_route_step()], &[]);
+        let data = [&shared_accounts_route_v2[..], &route_v2[8..]].concat();
+
+        let tx = legacy_tx([2, 1, 7], &keys, &[(11, accounts, data)]);
+        let tx = decode_transaction_bytes(&tx).unwrap();
+        assert!(tx.message.instructions[0].fill.is_some());
+        assert!(check_fill_exclusivity(&tx.message, TEST_MAKER_AUTH).is_exclusive());
+    }
+
+    #[test]
     fn test_only_the_layout_that_the_chain_reads_is_accepted() {
         // Side and amount in front of the params, with and without the discriminator.
         let wrong = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 100)]);
@@ -1149,5 +1166,63 @@ mod tests {
         assert_eq!(instruction.accounts[13].label.as_deref(), Some("user"));
         let quote_mint = &instruction.fill_mints.as_ref().unwrap().quote_mint;
         assert_eq!(quote_mint, &tx.message.account_keys[7]);
+    }
+
+    /// A type that is missing in `enum Swap` or `enum CandidateSwap`, or has other fields there
+    /// than in the published interface, hides the fill behind it.
+    #[cfg(feature = "cli")] // for serde_json
+    #[test]
+    fn test_every_published_swap_type_is_read() {
+        use serde_json::Value;
+
+        fn find<'a>(idl: &'a Value, name: &Value) -> &'a Value {
+            let mut types = idl["types"].as_array().unwrap().iter();
+            &types.find(|ty| ty["name"] == *name).unwrap()["type"]
+        }
+        /// Bytes of these fields when every number is zero and every list is empty
+        fn size_of_fields(idl: &Value, parent: &Value) -> usize {
+            let fields = parent["fields"].as_array().into_iter().flatten();
+            fields.map(|field| size(idl, &field["type"])).sum()
+        }
+        fn size(idl: &Value, ty: &Value) -> usize {
+            match ty.as_str() {
+                Some("bool" | "u8") => 1,
+                Some("u16") => 2,
+                Some("u32" | "bytes") => 4,
+                Some("u64") => 8,
+                Some("u128") => 16,
+                Some(other) => panic!("unknown type {other}"),
+                None if ty["option"] != Value::Null => 1,
+                None if ty["vec"] != Value::Null => 4,
+                None if ty["array"] != Value::Null => {
+                    ty["array"][1].as_u64().unwrap() as usize * size(idl, &ty["array"][0])
+                }
+                None => {
+                    let ty = find(idl, &ty["defined"]["name"]);
+                    match ty["variants"].get(0) {
+                        Some(first) => 1 + size_of_fields(idl, first),
+                        None => size_of_fields(idl, ty),
+                    }
+                }
+            }
+        }
+
+        let idl: Value = serde_json::from_str(include_str!("../idls/aggregator.json")).unwrap();
+        let variants = |name: &str| find(&idl, &name.into())["variants"].as_array().unwrap();
+        // DynamicV1: a list with one candidate, and no best position
+        let mut swaps = variants("Swap").iter();
+        let dynamic = swaps.position(|v| v["name"] == "DynamicV1").unwrap() as u8;
+        let candidate = (&[dynamic, 1, 0, 0, 0][..], &[0][..]);
+        for (name, (start, end)) in [("Swap", Default::default()), ("CandidateSwap", candidate)] {
+            for (tag, variant) in variants(name).iter().enumerate() {
+                let fields = vec![0; size_of_fields(&idl, variant)];
+                let step = [start, &[tag as u8], &fields, end, &[0x10, 0x27, 0, 1]].concat();
+                let route = route_v2_data(&[step, rfq_route_step()], &[]);
+                // Two RFQ steps in one route are no fill
+                let expected = variant["name"] != "JupiterRfqV2";
+                let found = decode_jupiter_rfq_fill(&route).is_some();
+                assert_eq!(found, expected, "{name}: {variant}");
+            }
+        }
     }
 }

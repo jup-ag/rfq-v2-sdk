@@ -114,7 +114,6 @@ pub struct DecodedTransaction {
 /// Anchored on the RFQ v2 program ID (which Jupiter's CPI dispatch passes as
 /// the entry preceding each step's accounts), then validated against the
 /// expected `fill_exact_in` signature shape:
-///   - position 0 (`user`) must be a writable signer,
 ///   - position 1 (`fill_authority`) must be a signer,
 ///   - position 10 (`instructions_sysvar`) must be the sysvar pubkey **OR** a
 ///     lookup-table placeholder (since the sysvar may live in an ALT).
@@ -130,9 +129,7 @@ where
         if block_start + FILL_EXACT_IN_ACCOUNT_COUNT > account_indices.len() {
             continue;
         }
-        let user = resolve(account_indices[block_start]);
-        let fill_authority = resolve(account_indices[block_start + 1]);
-        if !user.is_signer || !user.is_writable || !fill_authority.is_signer {
+        if !resolve(account_indices[block_start + 1]).is_signer {
             continue;
         }
         let sysvar = resolve(account_indices[block_start + 10]);
