@@ -5,7 +5,7 @@ Mirrors ``rust-sdk/examples/production_streaming.rs``:
 * Uses integer arithmetic for precise financial calculations.
 * Streams orderbooks for SOL/USDC and a custom MCT/USDC SPL token pair.
 * Demonstrates swap streaming with transaction signing via solders.
-* Signs a swap only after the ``decode-tx`` CLI (``cargo install --path
+* Signs a swap only after the ``decode-tx`` CLI (``cargo install --locked --path
   fill-decoder --features cli``) confirms it is a single fill against our live
   quotes; needs ``SOLANA_RPC_URL`` (and optionally ``FILL_DECODER_BIN``).
 """
@@ -334,7 +334,7 @@ def require_decoder(decoder_bin: str) -> None:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(
-            f"error: decode-tx is missing or too old ({exc}); run `cargo install --path "
+            f"error: decode-tx is missing or too old ({exc}); run `cargo install --locked --path "
             "fill-decoder --features cli` again or set FILL_DECODER_BIN"
         ) from exc
 

@@ -43,13 +43,14 @@ impl DatapiClient {
             .get(&url)
             .header("accept", "application/json")
             .send()
-            .await?;
+            .await
+            .map_err(|e| format!("{e:?}"))?;
 
         if !response.status().is_success() {
             return Err(format!("HTTP error: {}", response.status()).into());
         }
 
-        let price_response: DatapiResponse = response.json().await?;
+        let price_response: DatapiResponse = response.json().await.map_err(|e| format!("{e:?}"))?;
         Ok(price_response)
     }
 }

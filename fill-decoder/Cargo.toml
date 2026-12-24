@@ -17,7 +17,7 @@ borsh = { version = "1", features = ["derive"] }
 
 # CLI-only (optional, pulled in by the binary)
 clap = { version = "4", features = ["derive", "env"], optional = true }
-reqwest = { version = "0.11", features = ["json"], optional = true }
+reqwest = { version = "0.12", features = ["json"], optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "time"], optional = true }

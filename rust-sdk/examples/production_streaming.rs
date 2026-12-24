@@ -430,7 +430,7 @@ async fn get_accounts(
             .await
     }
     .await
-    .map_err(|e: reqwest::Error| e.without_url())?;
+    .map_err(|e: reqwest::Error| format!("{:?}", e.without_url()))?;
 
     if let Some(err) = resp.get("error") {
         return Err(format!("RPC error: {err}").into());
@@ -936,9 +936,6 @@ async fn run_quote_stream(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize the default crypto provider for rustls (must match the SDK's)
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // Initialize structured logging
     tracing_subscriber::fmt()
         .with_max_level(Level::INFO)

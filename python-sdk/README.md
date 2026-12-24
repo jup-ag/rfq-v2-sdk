@@ -35,7 +35,7 @@ The example needs `pip install ".[dev]"` (solders, base58, requests), Python 3.9
 `decode-tx` binary, which it uses to check every swap before signing it:
 
 ```bash
-cargo install --path fill-decoder --features cli   # from the repo root
+cargo install --locked --path fill-decoder --features cli   # from the repo root, needs Rust 1.88+
 export SOLANA_PRIVATE_KEY=...   # base58 maker keypair
 export MM_AUTH_TOKEN=...        # RFQ auth token
 export MM_MAKER_ID=...          # maker id
