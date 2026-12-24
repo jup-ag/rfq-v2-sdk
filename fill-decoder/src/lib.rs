@@ -7,7 +7,6 @@ pub mod analysis;
 pub mod decode;
 pub mod error;
 pub mod lookups;
-pub mod scanner;
 pub mod transaction;
 pub mod types;
 pub mod validation;
@@ -23,8 +22,6 @@ pub use decode::{
 };
 
 pub use analysis::analyze_fill;
-
-pub use scanner::scan_for_embedded_fill;
 
 pub use aggregator::{decode_jupiter_rfq_fill, extract_platform_fee_bps, JUPITER_PROGRAM_ID};
 
@@ -590,8 +587,7 @@ mod tests {
 
         assert_eq!(fill.taker_side, Side::Bid);
         // route_in (44,000,003) × bps (9706) / 10_000 — the amount that
-        // actually flows into the RFQ leg, not the route's total input and
-        // not the ~188-billion the buggy generic scanner used to invent.
+        // actually flows into the RFQ leg, not the route's total input.
         assert_eq!(fill.amount_in_atoms, 42_706_402);
         assert_eq!(fill.params.tick_size_qpb, 1);
         assert_eq!(fill.params.lot_size_base, 10_000_000);
@@ -864,7 +860,6 @@ mod tests {
         let levels = [(1u64, 1_000_000_000_000u64); 20];
         let data = build_instruction_data(Side::Bid, 20_000_000_000_000, 0, 1, 1_000_000, &levels);
         let ix = decode_fill_instruction(&data).unwrap();
-        assert!(analysis::is_params_plausible(&ix.params));
         assert!(analyze_fill(&ix).is_err());
     }
 

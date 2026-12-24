@@ -8,10 +8,7 @@
 mod common;
 
 use common::TestConfig;
-use fill_decoder::{
-    decode_transaction_base64, scan_for_embedded_fill, FillAnalysis, FillExactInInstruction,
-    JUPITER_PROGRAM_ID, RFQ_V2_PROGRAM_ID,
-};
+use fill_decoder::{decode_transaction_base64, FillAnalysis, FillExactInInstruction};
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 
@@ -295,24 +292,14 @@ async fn test_decode_spl_token_order() {
         println!("  ix[{i}] program: {}", ix.program_id);
     }
 
-    // Scan for the RFQ v2 fill — either as a direct instruction or embedded in Jupiter CPI
+    // Find the RFQ v2 fill — either a direct instruction or a step of a Jupiter route
     let mut found_rfq_v2 = false;
 
     for ix in &decoded.message.instructions {
-        if ix.program_id == RFQ_V2_PROGRAM_ID {
+        if let Some((fill_ix, analysis)) = &ix.fill {
+            println!("\n  RFQ v2 fill in an instruction of {}:", ix.program_id);
+            print_fill(fill_ix, analysis);
             found_rfq_v2 = true;
-            println!("\n  RFQ v2 instruction (direct):");
-            if let Some((fill_ix, analysis)) = &ix.fill {
-                print_fill(fill_ix, analysis);
-            }
-        }
-        if ix.program_id == JUPITER_PROGRAM_ID {
-            println!("\n  Jupiter aggregator instruction:");
-            if let Some((fill_ix, analysis)) = scan_for_embedded_fill(&ix.data) {
-                println!("  -> embedded RFQ v2 fill:");
-                print_fill(&fill_ix, &analysis);
-                found_rfq_v2 = true;
-            }
         }
     }
 
