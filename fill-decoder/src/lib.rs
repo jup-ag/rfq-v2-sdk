@@ -12,26 +12,23 @@ pub mod types;
 pub mod validation;
 pub use error::{FillDecoderError, Result};
 
-pub use types::{
-    FillAccounts, FillAnalysis, FillExactInInstruction, FillExactInParams, FillMints, Level, Side,
-};
+pub use types::{FillAnalysis, FillExactInInstruction, FillExactInParams, FillMints, Level, Side};
 
 pub use decode::{
-    decode_fill_accounts, decode_fill_instruction, is_fill_exact_in, FILL_ACCOUNT_LABELS,
-    FILL_EXACT_IN_ACCOUNT_COUNT, FILL_EXACT_IN_DISCRIMINATOR, RFQ_V2_PROGRAM_ID,
+    decode_fill_instruction, is_fill_exact_in, FILL_ACCOUNT_LABELS, FILL_EXACT_IN_ACCOUNT_COUNT,
+    FILL_EXACT_IN_DISCRIMINATOR, RFQ_V2_PROGRAM_ID,
 };
 
 pub use analysis::analyze_fill;
 
-pub use aggregator::{decode_jupiter_rfq_fill, extract_platform_fee_bps, JUPITER_PROGRAM_ID};
+pub use aggregator::{decode_jupiter_rfq_fill, JUPITER_PROGRAM_ID};
 
 pub use transaction::{
-    decode_message_base64, decode_transaction_base64, decode_transaction_bytes, AddressTableLookup,
-    DecodedInstruction, DecodedMessage, DecodedTransaction, MessageHeader, MessageVersion,
-    ResolvedAccount,
+    decode_transaction_base64, decode_transaction_bytes, AddressTableLookup, DecodedInstruction,
+    DecodedMessage, DecodedTransaction, MessageHeader, MessageVersion, ResolvedAccount,
 };
 
-pub use validation::{check_fill_exclusivity, check_fill_exclusivity_multi, ExclusivityReport};
+pub use validation::{check_fill_exclusivity, ExclusivityReport};
 
 pub use lookups::{parse_lookup_table_addresses, resolve_address_lookups, LookupTableMap};
 
@@ -87,22 +84,6 @@ mod tests {
         assert_eq!(ix.params.levels[0].qty_lots, 50);
         assert_eq!(ix.params.levels[1].px_ticks, 105);
         assert_eq!(ix.params.levels[1].qty_lots, 30);
-    }
-
-    #[test]
-    fn test_decode_accounts() {
-        let keys: Vec<[u8; 32]> = (0..11).map(|i| [i as u8; 32]).collect();
-        let accs = decode_fill_accounts(&keys).unwrap();
-        assert_eq!(accs.user, [0u8; 32]);
-        assert_eq!(accs.fill_authority, [1u8; 32]);
-        assert_eq!(accs.maker_base_token_account, [4u8; 32]);
-        assert_eq!(accs.quote_mint, [7u8; 32]);
-    }
-
-    #[test]
-    fn test_decode_accounts_too_few() {
-        let keys: Vec<[u8; 32]> = (0..5).map(|i| [i as u8; 32]).collect();
-        assert!(decode_fill_accounts(&keys).is_err());
     }
 
     // SOL/USDC example: lot_size_base = 1 (raw), tick_size_qpb = 1
@@ -191,16 +172,6 @@ mod tests {
         assert!((analysis.effective_price() - 100.0).abs() < f64::EPSILON);
     }
 
-    #[test]
-    fn test_display() {
-        let data = build_instruction_data(Side::Bid, 500, 9999, 1, 1, &[(100, 10)]);
-        let ix = decode_fill_instruction(&data).unwrap();
-        let analysis = analyze_fill(&ix).unwrap();
-        let s = format!("{}", analysis);
-        assert!(s.contains("Bid"));
-        assert!(s.contains("vwap_ticks: 100"));
-    }
-
     // ---- Transaction / Message decoding tests ----
 
     /// Real transaction from Solana mainnet containing a fill_exact_in instruction.
@@ -247,37 +218,6 @@ mod tests {
 
         // Print the full decoded output for manual inspection
         println!("{}", tx);
-    }
-
-    #[test]
-    fn test_decode_real_message_only() {
-        // Extract the message portion from the same real transaction.
-        // Wire format: compact-u16(num_sigs) + num_sigs × 64-byte sigs + message.
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let tx_bytes = STANDARD.decode(REAL_TX_BASE64).unwrap();
-        // num_sigs = 2 → compact-u16 encodes as single byte 0x02
-        // skip: 1 (compact header) + 2 * 64 (signatures) = 129 bytes
-        let msg_bytes = &tx_bytes[129..];
-        let msg_b64 = STANDARD.encode(msg_bytes);
-
-        let msg = decode_message_base64(&msg_b64).unwrap();
-
-        assert_eq!(msg.version, MessageVersion::V0);
-        assert_eq!(msg.account_keys.len(), 14);
-
-        // Same fill should be found
-        let fill_ix = msg
-            .instructions
-            .iter()
-            .find(|ix| ix.fill.is_some())
-            .expect("should find embedded fill_exact_in params");
-
-        let (fill, analysis) = fill_ix.fill.as_ref().unwrap();
-        assert!(fill.amount_in_atoms > 0);
-        assert!(fill.params.tick_size_qpb > 0);
-        assert!(analysis.levels_consumed > 0);
-
-        println!("{}", msg);
     }
 
     // ---- Second real transaction: A3QA token → USDC fill ----
@@ -357,13 +297,6 @@ mod tests {
 
         let report = check_fill_exclusivity(msg, fill_authority);
         assert!(report.is_exclusive(), "fill_authority: {}", report);
-
-        // Convenience: check all at once.
-        assert!(
-            check_fill_exclusivity_multi(msg, &[maker_base, maker_quote, fill_authority])
-                .iter()
-                .all(|r| r.is_exclusive())
-        );
     }
 
     #[test]
@@ -525,20 +458,6 @@ mod tests {
         assert_eq!(labels[10], "instructions_sysvar");
     }
 
-    #[test]
-    fn test_fill_exclusivity_multi() {
-        let tx = decode_transaction_base64(REAL_TX2_BASE64).unwrap();
-        let msg = &tx.message;
-
-        let keys = [
-            "FmQGEXvc2houbBgw1HVPYf7gA6JBxzhCMUQWK1tky7B9",
-            "FUU2uSdMnTVcZWesD5Fen8AJUs7mSMdnM6qKMUCnqVw6",
-        ];
-        let reports = check_fill_exclusivity_multi(msg, &keys);
-        assert_eq!(reports.len(), 2);
-        assert!(reports.iter().all(|r| r.is_exclusive()));
-    }
-
     /// 4-step Jupiter route_v2 where the RFQ leg sits mid-chain
     /// (input_index = 2, fed by an upstream RaydiumClmm step's output).
     const REAL_TX4_BASE64: &str = "AuqP2BRrYGvIj/W7IBvvHyVEx/Wcz0Wm0CaCKATCWu8p6pZGezgaDdrWsRow7IJ0eqSa1uAb9AngHuRSL6NwWQkVNwTug9FqMeZW3bHCLaKYjnEF/eg8qCJEkJGz2O4sP3NRjTumDDEAI1m5Hn47x1FTmIyKYB7KxvwfjRgrQwsDgAIBBhIXivRTIfL2uclOoIDaVlBRpbZc0/1vt/0tfj2F5/QWGcOAvIYcfaKJKbntsRZhkmE5z6xpVI3UbVOSlAkYpnljIX3c5GeIjZQcJMPv+W9LORUt/YNNiYuyDC5Va3cg7p1YQqAVCY/gBTNjDhUjvsFmo9dtqaQsQOlQPBLYpWjpplzPNY+qGCNzKDGfvcpquLUNmZGsvm3fcwmDcTz0Gcq8e4ue0QRgjQsXQGRHxH6q7feThbaaa1qKHMGdrm01qO+PPTr71nYMqeKudzQr8hwkyc5nl/ZBHKqHn+WoZzDRHotko3tr+j4T3bf58aiXZfUv+dBChleWTWDBjxOB/BORjV2jRG3lLHpikQscgXyH/fbz98hlrGb2KJ2mI0wuGJGvvWBkXYRoVQrowF+Qj0uxxf4glrSiRkPLjfRw11+Zl9NvPqZ7il6X2pDA57IZpJ4hICBvo5Lb9BnL7zRf9rw86zUZxt7gqJneytRCD2WD/g7IaVAM5kiJ4AsS6/qnnbwDBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAALw1n9V4Uh7ztRZFBlw3IE5nZpsKp/d96y1JFGAScORfCeTUjwGeOKmNaN8QhVjkQuAyPqrOdqWbR2vIsdN/sy4EedVb8jHAbu50xW7OaBUH/bGy3qP0jlECsc2iVrwTjwan1RcYe9FmNdrUBFX9wsDBJMaPIVZ1pdu6y18IAAAABt324ddloZPZy+FGzut5rBy0he1fWzeROoz1hX7/AKkwCSNhP6lRiaATYvHGYgVAlrUDkQIVTEOdi7Tlpw7JAwUMAAUCalgEAAwACQMEEQQAAAAAAA8FCQAjER8Jk/F7ZPSErnb3Dz4ACgYqDRERDyAPCyURESQAEiojChQJFQcCCBMpACgaCgMZGx4RHRwPDgABCQMEBSMhEREQJxEWJhcYCQYAImm7ZPrMMcSvFAAw7326AgAAY2YXEwAAAABkAAoAAAAEAAAALwEANxEAAxrZFQACeAAsAAAAgKwBagAAAAABAAAAAAAAAICWmAAAAAAAAQAAAJ6KDgAAAAAACgAAAAAAAAAQJwIDaRAnAwQRAwkAAAEJBCm/lQcqT78E33F1k+c4vMwhJygVwkcagNn59VWw1IQlAAUTACgBF3e1Hwi9jFUGJi6HHxxyBS+upOGzy/UKPjOBDttDtzudBFg+WTsCNj3FowmaMdRo5uFCzdySENNYqALhvJ3Zs7YaaCHuvsvC5AMoJCcCGRf10YNGzrwO3aesPuetei3vDGJDYVRvEkiu3YQxk0PsAwZUUFVvcFcDAwQc";
@@ -665,71 +584,6 @@ mod tests {
         assert_eq!(analysis.amount_out_atoms, 0);
         assert_eq!(analysis.levels_consumed, 0);
         assert_eq!(analysis.total_lots_filled, 0);
-    }
-
-    // ---- platform_fee_bps extraction ----
-
-    const ROUTE_DISC: [u8; 8] = [229, 23, 203, 151, 122, 227, 173, 42];
-    const SHARED_ACCOUNTS_ROUTE_V2_DISC: [u8; 8] = [209, 152, 83, 147, 124, 254, 216, 233];
-    const ROUTE_V2_DISC: [u8; 8] = [187, 100, 250, 204, 49, 196, 175, 20];
-
-    #[test]
-    fn test_extract_platform_fee_v1_ignores_trailing() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&ROUTE_DISC);
-        // route_plan: Vec<RoutePlanStep> with one Saber (unit variant, tag 0) step
-        data.extend_from_slice(&1u32.to_le_bytes()); // route_plan len
-        data.push(0); // Swap::Saber
-        data.push(100); // percent
-        data.push(0); // input_index
-        data.push(1); // output_index
-        data.extend_from_slice(&1_000_000u64.to_le_bytes()); // in_amount
-        data.extend_from_slice(&990_000u64.to_le_bytes()); // quoted_out_amount
-        data.extend_from_slice(&50u16.to_le_bytes()); // slippage_bps
-        data.push(25); // platform_fee_bps (u8) — the value we want
-                       // trailing RemainingAccountsInfo: one slice {accounts_type, length}
-        data.extend_from_slice(&1u32.to_le_bytes()); // slices len
-        data.push(7); // accounts_type
-        data.push(3); // length — ends up as the final byte
-
-        assert_eq!(extract_platform_fee_bps(&data), Some(25));
-        // The old heuristic returned the last byte (3), proving the bug.
-        assert_eq!(*data.last().unwrap(), 3);
-    }
-
-    #[test]
-    fn test_extract_platform_fee_route_v2() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&ROUTE_V2_DISC);
-        data.extend_from_slice(&2_000_000u64.to_le_bytes()); // in_amount
-        data.extend_from_slice(&1_980_000u64.to_le_bytes()); // quoted_out_amount
-        data.extend_from_slice(&50u16.to_le_bytes()); // slippage_bps
-        data.extend_from_slice(&30u16.to_le_bytes()); // platform_fee_bps (u16)
-        data.extend_from_slice(&0u16.to_le_bytes()); // positive_slippage_bps
-        data.extend_from_slice(&0u32.to_le_bytes()); // route_plan len = 0
-
-        assert_eq!(extract_platform_fee_bps(&data), Some(30));
-    }
-
-    #[test]
-    fn test_extract_platform_fee_shared_v2() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&SHARED_ACCOUNTS_ROUTE_V2_DISC);
-        data.push(1); // id
-        data.extend_from_slice(&2_000_000u64.to_le_bytes()); // in_amount
-        data.extend_from_slice(&1_980_000u64.to_le_bytes()); // quoted_out_amount
-        data.extend_from_slice(&50u16.to_le_bytes()); // slippage_bps
-        data.extend_from_slice(&30u16.to_le_bytes()); // platform_fee_bps (u16)
-        data.extend_from_slice(&0u16.to_le_bytes()); // positive_slippage_bps
-        data.extend_from_slice(&0u32.to_le_bytes()); // route_plan len = 0
-
-        assert_eq!(extract_platform_fee_bps(&data), Some(30));
-    }
-
-    #[test]
-    fn test_extract_platform_fee_non_route() {
-        assert_eq!(extract_platform_fee_bps(&[0u8; 8]), None); // unknown disc
-        assert_eq!(extract_platform_fee_bps(&[1, 2, 3]), None); // too short
     }
 
     // ---- Rejection tests ----
@@ -919,7 +773,7 @@ mod tests {
 
     /// The same steps in the older `route` layout: disc | plan | in | quoted | slippage | fee.
     fn route_v1_data(steps: &[Vec<u8>]) -> Vec<u8> {
-        let mut d = ROUTE_DISC.to_vec();
+        let mut d = vec![229u8, 23, 203, 151, 122, 227, 173, 42];
         d.extend_from_slice(&(steps.len() as u32).to_le_bytes());
         for step in steps {
             let (swap, tail) = step.split_at(step.len() - 4); // tail: bps (2 bytes), input, output

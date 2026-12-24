@@ -27,9 +27,9 @@ from .common import (
 # Optional dep: tests are decorated with skipif so they remain importable
 # even when ``requests`` is missing in a stripped-down install.
 try:  # noqa: SIM105
-    import requests  # type: ignore[import]
+    import requests
 except ImportError:  # pragma: no cover
-    requests = None  # type: ignore[assignment]
+    requests = None
 
 
 pytestmark = [
@@ -210,7 +210,7 @@ def test_decode_spl_token_order():
 
     import base64
 
-    from solders.transaction import VersionedTransaction  # type: ignore[import]
+    from solders.transaction import VersionedTransaction
 
     tx_bytes = base64.b64decode(tx_b64)
     tx = VersionedTransaction.from_bytes(tx_bytes)

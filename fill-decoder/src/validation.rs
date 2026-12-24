@@ -84,17 +84,3 @@ pub fn check_fill_exclusivity(message: &DecodedMessage, pubkey: &str) -> Exclusi
         non_fill_instruction_indices: non_fill_indices,
     }
 }
-
-/// Check multiple public keys at once and return a report for each.
-///
-/// Convenience wrapper around [`check_fill_exclusivity`] for checking all
-/// maker-related accounts in one call.
-pub fn check_fill_exclusivity_multi(
-    message: &DecodedMessage,
-    pubkeys: &[&str],
-) -> Vec<ExclusivityReport> {
-    pubkeys
-        .iter()
-        .map(|pk| check_fill_exclusivity(message, pk))
-        .collect()
-}

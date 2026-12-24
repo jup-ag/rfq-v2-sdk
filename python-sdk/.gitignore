@@ -40,11 +40,6 @@ htmlcov/
 .tox/
 .hypothesis/
 
-# MyPy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
 # Environment variables
 .env
 .env.local

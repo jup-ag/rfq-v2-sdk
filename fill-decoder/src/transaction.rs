@@ -251,16 +251,6 @@ pub fn decode_transaction_bytes(data: &[u8]) -> crate::Result<DecodedTransaction
     })
 }
 
-/// Decode a base-64 encoded Solana message (**without** signatures).
-pub fn decode_message_base64(input: &str) -> crate::Result<DecodedMessage> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let bytes = STANDARD
-        .decode(input)
-        .map_err(|e| FillDecoderError::other(format!("invalid base64: {e}")))?;
-    let mut offset = 0;
-    parse_message(&bytes, &mut offset)
-}
-
 /// Raw intermediate instruction before account resolution.
 struct RawInstruction {
     program_id_index: u8,
@@ -467,7 +457,7 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
                 .map(|(pos, &idx)| {
                     let mut acct = resolve(idx);
                     // Direct fill: standard 11-account layout starts at position 0.
-                    if is_direct_fill && is_rfq_program && pos < FILL_ACCOUNT_LABELS.len() {
+                    if is_direct_fill && pos < FILL_ACCOUNT_LABELS.len() {
                         acct.label = Some(FILL_ACCOUNT_LABELS[pos].to_string());
                     }
                     // Embedded fill: 11-account block starts at embedded_block_start.

@@ -7,7 +7,6 @@
 use crate::error::{MarketMakerError, Result};
 use crate::types::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 use tonic::Streaming;
@@ -19,7 +18,7 @@ pub struct StreamHandle<Out, In> {
     /// Direct gRPC stream of incoming updates from the server
     pub update_receiver: Streaming<In>,
     stats: Mutex<ConnectionStats>,
-    is_closed: Arc<AtomicBool>,
+    is_closed: AtomicBool,
 }
 
 /// Stream of outbound [`MarketMakerQuote`]s and inbound [`QuoteUpdate`]s
@@ -34,7 +33,7 @@ impl<Out, In> StreamHandle<Out, In> {
             sender,
             update_receiver,
             stats: Mutex::new(ConnectionStats::default()),
-            is_closed: Arc::new(AtomicBool::new(false)),
+            is_closed: AtomicBool::new(false),
         }
     }
 

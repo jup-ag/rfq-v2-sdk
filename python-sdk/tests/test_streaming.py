@@ -93,27 +93,6 @@ async def test_quote_stream_round_trip(echo_endpoint):
 
 
 @pytest.mark.asyncio
-async def test_quote_stream_async_iterator(echo_endpoint):
-    """The ``updates()`` helper exposes an async iterator (matches Rust API)."""
-    client = await MarketMakerClient.connect(echo_endpoint)
-    stream = await client.start_streaming()
-    try:
-        await stream.send(_quote())
-        await stream.send(_quote(seq=2))
-
-        seen = 0
-        async for update in stream.updates():
-            assert update_helpers.is_new_quote(update)
-            seen += 1
-            if seen >= 2:
-                break
-        assert seen == 2
-    finally:
-        await stream.close()
-        await client.close()
-
-
-@pytest.mark.asyncio
 async def test_swap_stream_ping_pong(echo_endpoint):
     client = await MarketMakerClient.connect(echo_endpoint)
     stream = await client.start_swap_streaming()
