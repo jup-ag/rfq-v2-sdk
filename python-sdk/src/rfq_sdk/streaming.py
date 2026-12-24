@@ -13,7 +13,7 @@ from typing import AsyncIterator, Optional, Union
 
 import grpc
 
-from protos.market_maker_pb2 import (
+from .protos.market_maker_pb2 import (
     MarketMakerQuote,
     MarketMakerSwap,
     QuoteUpdate,
@@ -89,6 +89,8 @@ class ConnectionStats:
 
 # --- Stream handle ---------------------------------------------------------
 
+_END_OF_STREAM = object()
+
 class StreamHandle:
     """Handle for managing a bidirectional gRPC stream.
 
@@ -110,13 +112,41 @@ class StreamHandle:
         self._is_closed = False
         self._stats = ConnectionStats()
         self._stats_lock = asyncio.Lock()
+        # Cancelling a pending grpc.aio read() cancels the whole call, so a
+        # single task owns the read and timeouts only cancel the queue wait.
+        # Bounded so a caller that never receives backpressures the reader (as gRPC flow control did).
+        self._inbox: asyncio.Queue = asyncio.Queue(maxsize=self._config.send_buffer_size)
+        self._reader = asyncio.ensure_future(self._read_loop())
+
+    def _put_end_nowait(self) -> None:
+        # A full inbox means no receiver is blocked on get(), so dropping is safe.
+        try:
+            self._inbox.put_nowait(_END_OF_STREAM)
+        except asyncio.QueueFull:
+            pass
+
+    async def _read_loop(self) -> None:
+        """Move updates from the call onto the inbox; the end or an error is queued last."""
+        try:
+            while True:
+                update = await self._update_stream.read()
+                if update is None or update is grpc.aio.EOF:
+                    break
+                await self._inbox.put(update)
+        except asyncio.CancelledError:
+            self._put_end_nowait()
+            raise
+        except Exception as exc:  # noqa: BLE001 - surfaced to the receiver
+            await self._inbox.put(exc)
+        await self._inbox.put(_END_OF_STREAM)
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message to the gRPC server.
 
-        Raises :class:`StreamingError` if the stream is closed.
+        Raises :class:`StreamingError` if the stream is closed or the server
+        has ended it.
         """
-        if self._is_closed:
+        if self._is_closed or self._update_stream.done():
             raise StreamingError("Stream has been closed")
         try:
             await self._queue.put(msg)
@@ -135,21 +165,18 @@ class StreamHandle:
         """
         if self._is_closed:
             return None
-        try:
-            update = await self._update_stream.read()
-        except asyncio.CancelledError:
+        update = await self._inbox.get()
+
+        if update is _END_OF_STREAM:
             self._is_closed = True
+            self._put_end_nowait()  # wake any other concurrent receiver
             return None
-        except grpc.RpcError as rpc_err:
+        if isinstance(update, Exception):
             async with self._stats_lock:
                 self._stats.error_encountered()
-            raise GrpcError(rpc_err) from rpc_err
-
-        # gRPC aio uses an end-of-stream sentinel; both ``None`` and
-        # ``grpc.aio.EOF`` indicate the stream is finished.
-        if update is None or update is grpc.aio.EOF:
-            self._is_closed = True
-            return None
+            if isinstance(update, grpc.RpcError):
+                raise GrpcError(update) from update
+            raise StreamingError(f"Stream reader failed: {update}") from update
 
         async with self._stats_lock:
             self._stats.update_received()
@@ -178,6 +205,9 @@ class StreamHandle:
             self._queue.put_nowait(None)
         except asyncio.QueueFull:
             pass
+
+        self._reader.cancel()
+        self._put_end_nowait()
 
         # Cancel the inbound stream
         try:

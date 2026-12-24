@@ -6,10 +6,9 @@ Re-exports the generated protobuf types under stable names, defines
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Optional
 
-from protos.market_maker_pb2 import (  # re-exported for convenience
+from .protos.market_maker_pb2 import (  # re-exported for convenience
     Cluster,
     GetAllOrderbooksRequest,
     GetAllOrderbooksResponse,
@@ -34,10 +33,7 @@ from protos.market_maker_pb2 import (  # re-exported for convenience
 # --- Default constants ------------------------------------------------------
 
 DEFAULT_TIMEOUT_SECS: int = 30
-"""Default connection timeout in seconds."""
-
-DEFAULT_CHANNEL_BUFFER_SIZE: int = 1000
-"""Default channel buffer size for streaming."""
+"""Default deadline for unary RPCs, in seconds."""
 
 DEFAULT_ENDPOINT: str = "http://localhost:2408"
 
@@ -115,13 +111,6 @@ class QuoteHelper:
     """Helper methods for working with :class:`MarketMakerQuote`."""
 
     @staticmethod
-    def is_expired(quote: MarketMakerQuote) -> bool:
-        """Check if the quote has expired (current time vs. timestamp + expiry)."""
-        # `timestamp` is in microseconds; `quote_expiry_time` is a duration in seconds.
-        now_micros = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-        return now_micros > quote.timestamp + quote.quote_expiry_time * 1_000_000
-
-    @staticmethod
     def best_bid(quote: MarketMakerQuote) -> Optional[PriceLevel]:
         """Get the best bid price level (highest price)."""
         if not quote.bid_levels:
@@ -155,7 +144,6 @@ class QuoteHelper:
 __all__ = [
     # Constants
     "DEFAULT_TIMEOUT_SECS",
-    "DEFAULT_CHANNEL_BUFFER_SIZE",
     "DEFAULT_ENDPOINT",
     # Configuration
     "ClientConfig",

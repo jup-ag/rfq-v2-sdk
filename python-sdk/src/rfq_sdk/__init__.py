@@ -16,7 +16,6 @@ convenience re-exports available directly on ``rfq_sdk``.
 """
 
 __version__ = "0.1.0"
-VERSION: str = __version__
 
 # --- Submodules (re-exported as `rfq_sdk.<name>`) -------------------------
 
@@ -33,8 +32,6 @@ from .error import (
     ConnectionError,
     GrpcError,
     MarketMakerError,
-    OtherError,
-    SerializationError,
     StreamingError,
     TimeoutError,
     ValidationError,
@@ -43,7 +40,6 @@ from .error import (
 # --- Constants, configuration, helpers & protobuf types -------------------
 
 from .types import (
-    DEFAULT_CHANNEL_BUFFER_SIZE,
     DEFAULT_ENDPOINT,
     DEFAULT_TIMEOUT_SECS,
     ClientConfig,
@@ -89,7 +85,6 @@ from .streaming import (
 # export list has a single source of truth.
 __all__ = [
     "__version__",
-    "VERSION",
     "MarketMakerClient",
     "builders",
     "error",

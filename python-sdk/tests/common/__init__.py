@@ -12,6 +12,7 @@ from typing import Optional
 
 import base58
 from solders.keypair import Keypair  # type: ignore[import]
+from solders.message import to_bytes_versioned  # type: ignore[import]
 from solders.transaction import VersionedTransaction  # type: ignore[import]
 
 
@@ -97,27 +98,17 @@ def sign_transaction(unsigned_tx_base64: str, keypair: "Keypair") -> str:
     tx_bytes = base64.b64decode(unsigned_tx_base64)
     transaction = VersionedTransaction.from_bytes(tx_bytes)
 
-    account_keys = transaction.message.account_keys
+    num_signers = transaction.message.header.num_required_signatures
+    signer_keys = list(transaction.message.account_keys)[:num_signers]
     pubkey = keypair.pubkey()
-    signer_index = next(
-        (i for i, k in enumerate(account_keys) if k == pubkey),
-        None,
-    )
-    if signer_index is None:
-        raise AssertionError(
-            f"Taker pubkey {pubkey} not found in transaction account keys"
-        )
+    if pubkey not in signer_keys:
+        raise AssertionError(f"Pubkey {pubkey} is not a required signer of the transaction")
+    signer_index = signer_keys.index(pubkey)
 
-    # solders requires constructing a fresh VersionedTransaction with all
-    # signers; replicate the Rust behaviour by signing the serialized message
-    # and inlining the signature at the appropriate slot.
-    signed = VersionedTransaction(transaction.message, [keypair])
-    sigs = list(signed.signatures)
-    # Replace the relevant signature in the original signature vector
-    original_signatures = list(transaction.signatures)
-    original_signatures[signer_index] = sigs[0]
-
-    signed_full = VersionedTransaction.populate(transaction.message, original_signatures)
+    # Sign only our own slot; VersionedTransaction(msg, [keypair]) demands every signer.
+    signatures = list(transaction.signatures)
+    signatures[signer_index] = keypair.sign_message(to_bytes_versioned(transaction.message))
+    signed_full = VersionedTransaction.populate(transaction.message, signatures)
     return base64.b64encode(bytes(signed_full)).decode("ascii")
 
 

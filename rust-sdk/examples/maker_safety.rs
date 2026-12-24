@@ -35,6 +35,9 @@
 //! one is not. To confirm the *on-chain* fix, submit the printed malicious
 //! base64 to preprod and expect `MakerAppearsInOtherInstruction`.
 //!
+//! The honest, malicious and spoofed-transfer cases also run as unit tests in
+//! fill-decoder (`cargo test` in `fill-decoder/`).
+//!
 //! Run with:
 //!   cargo run -p market-maker-client-sdk --example maker_safety
 

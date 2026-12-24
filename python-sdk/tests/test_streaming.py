@@ -5,13 +5,14 @@ the client sends a quote, the server echoes a NEW :class:`QuoteUpdate`, and
 the client receives it with stats updated correctly.
 """
 
+import asyncio
 import socket
 
 import grpc
 import pytest
 
-from protos.market_maker_pb2 import QuoteUpdate, SwapMessageType, SwapUpdate, UpdateType
-from protos.market_maker_pb2_grpc import (
+from rfq_sdk.protos.market_maker_pb2 import QuoteUpdate, SwapMessageType, SwapUpdate, UpdateType
+from rfq_sdk.protos.market_maker_pb2_grpc import (
     MarketMakerIngestionServiceServicer,
     add_MarketMakerIngestionServiceServicer_to_server,
 )
@@ -23,7 +24,9 @@ class _EchoService(MarketMakerIngestionServiceServicer):
     """Mock service that echoes a NEW update for each quote and pongs each ping."""
 
     async def StreamQuotes(self, request_iterator, context):  # noqa: N802
-        async for _quote in request_iterator:
+        async for quote in request_iterator:
+            if quote.maker_id == "abort":
+                await context.abort(grpc.StatusCode.UNAVAILABLE, "server restarting")
             yield QuoteUpdate(update_type=UpdateType.UPDATE_TYPE_NEW)
 
     async def StreamSwap(self, request_iterator, context):  # noqa: N802
@@ -57,10 +60,10 @@ async def echo_endpoint():
         await server.stop(0)
 
 
-def _quote(seq: int = 1):
+def _quote(seq: int = 1, maker: str = "m"):
     return (
         MarketMakerQuoteBuilder()
-        .maker_id("m")
+        .maker_id(maker)
         .sol_usdc_pair()
         .maker_address("a")
         .lot_size_base(1)
@@ -163,3 +166,86 @@ async def test_send_after_close_raises(echo_endpoint):
             await stream.send(_quote())
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_survives_receive_timeout(echo_endpoint):
+    from rfq_sdk import TimeoutError as SdkTimeoutError
+
+    client = await MarketMakerClient.connect(echo_endpoint)
+    stream = await client.start_streaming()
+    try:
+        await stream.send(_quote(1))
+        assert await stream.receive_update_timeout(2.0) is not None
+
+        with pytest.raises(SdkTimeoutError):
+            await stream.receive_update_timeout(0.2)
+
+        await stream.send(_quote(2))
+        assert await stream.receive_update_timeout(2.0) is not None
+    finally:
+        await stream.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_send_after_server_abort_raises(echo_endpoint):
+    from rfq_sdk import StreamingError
+
+    client = await MarketMakerClient.connect(echo_endpoint)
+    stream = await client.start_streaming()
+    try:
+        await stream.send(_quote(1, maker="abort"))
+        await asyncio.sleep(0.5)
+        with pytest.raises(StreamingError):
+            await stream.send(_quote(2))
+    finally:
+        await stream.close()
+        await client.close()
+
+
+class _FakeCall:
+    """Stands in for a grpc.aio call; ``read`` runs ``behaviour`` then returns EOF."""
+
+    def __init__(self, behaviour):
+        self._behaviour = behaviour
+
+    async def read(self):
+        await self._behaviour()
+        return grpc.aio.EOF
+
+    def done(self):
+        return False
+
+    def cancel(self):
+        return True
+
+
+@pytest.mark.asyncio
+async def test_unexpected_reader_error_surfaces_as_streaming_error():
+    from rfq_sdk import StreamingError
+    from rfq_sdk.streaming import StreamHandle
+
+    async def boom():
+        raise ValueError("decode failed")
+
+    handle = StreamHandle(asyncio.Queue(), _FakeCall(boom))
+    with pytest.raises(StreamingError) as info:
+        await asyncio.wait_for(handle.receive_update(), 2.0)
+    assert isinstance(info.value.__cause__, ValueError)
+    await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_receivers_all_see_end_of_stream():
+    from rfq_sdk.streaming import StreamHandle
+
+    async def delay():
+        await asyncio.sleep(0.1)
+
+    handle = StreamHandle(asyncio.Queue(), _FakeCall(delay))
+    results = await asyncio.wait_for(
+        asyncio.gather(handle.receive_update(), handle.receive_update()), 2.0
+    )
+    assert results == [None, None]
+    await handle.close()

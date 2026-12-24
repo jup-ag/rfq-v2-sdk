@@ -11,13 +11,15 @@ import socket
 import grpc
 import pytest
 
-from protos.market_maker_pb2 import (
+from rfq_sdk.protos.market_maker_pb2 import (
     Cluster,
+    GetAllOrderbooksResponse,
     GetQuotesResponse,
     MarketMakerQuote,
     PriceLevel,
+    SequenceNumberResponse,
 )
-from protos.market_maker_pb2_grpc import (
+from rfq_sdk.protos.market_maker_pb2_grpc import (
     MarketMakerIngestionServiceServicer,
     add_MarketMakerIngestionServiceServicer_to_server,
 )
@@ -111,3 +113,50 @@ async def test_client_context_manager(mock_server):
     async with await MarketMakerClient.connect(mock_server) as client:
         resp = await client.get_quotes(TokenPairHelper.sol_usdc(), "test-token")
         assert len(resp.quotes) == 1
+
+
+@pytest.mark.asyncio
+async def test_endpoint_with_trailing_slash_connects(mock_server):
+    """A URL copied with its trailing slash must not end up in the host name."""
+    async with await MarketMakerClient.connect(mock_server + "/") as client:
+        resp = await client.get_quotes(TokenPairHelper.sol_usdc(), "test-token")
+        assert len(resp.quotes) == 1
+
+
+class _DeadlineRecorder(MarketMakerIngestionServiceServicer):
+    """Records the deadline each unary call arrived with."""
+
+    def __init__(self):
+        self.remaining = {}
+
+    async def GetLastSequenceNumber(self, request, context):  # noqa: N802
+        self.remaining["seq"] = context.time_remaining()
+        return SequenceNumberResponse(success=True, last_sequence_number=0, message="")
+
+    async def GetQuotes(self, request, context):  # noqa: N802
+        self.remaining["quotes"] = context.time_remaining()
+        return GetQuotesResponse()
+
+    async def GetAllOrderbooks(self, request, context):  # noqa: N802
+        self.remaining["orderbooks"] = context.time_remaining()
+        return GetAllOrderbooksResponse(timestamp=0)
+
+
+@pytest.mark.asyncio
+async def test_unary_calls_carry_a_deadline():
+    service = _DeadlineRecorder()
+    server = grpc.aio.server()
+    add_MarketMakerIngestionServiceServicer_to_server(service, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    client = await MarketMakerClient.connect(f"http://127.0.0.1:{port}")
+    try:
+        await client.get_last_sequence_number("m")
+        await client.get_quotes(TokenPairHelper.sol_usdc())
+        await client.get_all_orderbooks()
+        assert set(service.remaining) == {"seq", "quotes", "orderbooks"}
+        for remaining in service.remaining.values():
+            assert remaining is not None and 0 < remaining <= 31  # 30 s deadline, plus rounding
+    finally:
+        await client.close()
+        await server.stop(0)

@@ -416,85 +416,23 @@ fn split_route_args(data: &[u8]) -> Option<(RouteShape, &[u8])> {
     Some((shape, data.get(8 + shape.id_prefix as usize..)?))
 }
 
+/// Decode the fill of a Jupiter route. Returns `None` unless the route plan
+/// parses and holds exactly one `JupiterRfqV2` step that decodes; no byte scanning.
 pub fn decode_jupiter_rfq_fill(data: &[u8]) -> Option<(FillExactInInstruction, FillAnalysis)> {
-    if let Some((steps, in_amount, _)) = parse_route_steps(data) {
-        if let Some(result) = steps
-            .iter()
-            .find_map(|(side, fill_data, input_idx, _, bps)| {
-                let reliable_in = if *input_idx == 0 {
-                    in_amount.map(|r| apply_bps(r, *bps))
-                } else {
-                    None
-                };
-                try_decode_rfq_fill(side, fill_data, reliable_in)
-            })
-        {
-            return Some(result);
-        }
-        if !steps.is_empty() {
-            return None;
-        }
-    }
-    scan_via_tag_byte_full(data)
-}
-
-fn route_in_amount_from_header(data: &[u8]) -> Option<u64> {
-    let disc: [u8; 8] = data.get(..8)?.try_into().ok()?;
-    let offset = match disc {
-        ROUTE_V2 => 8,
-        SHARED_ACCOUNTS_ROUTE_V2 => 9,
-        _ => return None,
+    let (steps, in_amount, _) = parse_route_steps(data)?;
+    let [(side, fill_data, input_idx, _, bps)] = steps.as_slice() else {
+        return None;
     };
-    let bytes: [u8; 8] = data.get(offset..offset + 8)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
+    let reliable_in = if *input_idx == 0 {
+        in_amount.map(|r| apply_bps(r, *bps))
+    } else {
+        None
+    };
+    try_decode_rfq_fill(side, fill_data, reliable_in)
 }
 
 fn apply_bps(route_in: u64, bps: u16) -> u64 {
     ((route_in as u128) * (bps as u128) / 10_000) as u64
-}
-
-fn scan_via_tag_byte_full(data: &[u8]) -> Option<(FillExactInInstruction, FillAnalysis)> {
-    const JUPITER_RFQ_V2_TAG: u8 = 120;
-    let route_in_amount = route_in_amount_from_header(data);
-
-    for i in 0..data.len() {
-        if data[i] != JUPITER_RFQ_V2_TAG {
-            continue;
-        }
-        if i + 6 > data.len() {
-            break;
-        }
-        let side = data[i + 1];
-        if side > 1 {
-            continue;
-        }
-        let fill_data_len =
-            u32::from_le_bytes([data[i + 2], data[i + 3], data[i + 4], data[i + 5]]) as usize;
-        if !(16..=1024).contains(&fill_data_len) {
-            continue;
-        }
-        let fill_data_end = i + 6 + fill_data_len;
-        if fill_data_end + 4 > data.len() {
-            continue;
-        }
-        let fill_data = &data[i + 6..fill_data_end];
-        let jup_side = if side == 0 {
-            JupSide::Bid
-        } else {
-            JupSide::Ask
-        };
-        let bps = u16::from_le_bytes([data[fill_data_end], data[fill_data_end + 1]]);
-        let input_idx = data[fill_data_end + 2];
-        let reliable_in = if input_idx == 0 {
-            route_in_amount.map(|r| apply_bps(r, bps))
-        } else {
-            None
-        };
-        if let Some(result) = try_decode_rfq_fill(&jup_side, fill_data, reliable_in) {
-            return Some(result);
-        }
-    }
-    None
 }
 
 pub fn extract_platform_fee_bps(data: &[u8]) -> Option<u16> {

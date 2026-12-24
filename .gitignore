@@ -14,5 +14,5 @@ venv/
 
 # Generated protobuf stubs — produced by `python scripts/generate_protos.py`
 # or by `pip install` (see python-sdk/setup.py).
-python-sdk/src/protos/market_maker_pb2.py
-python-sdk/src/protos/market_maker_pb2_grpc.py
+python-sdk/src/rfq_sdk/protos/market_maker_pb2.py
+python-sdk/src/rfq_sdk/protos/market_maker_pb2_grpc.py

@@ -1,13 +1,12 @@
 //! Transaction and message decoding for Solana V0 / Legacy transactions.
 
-use crate::aggregator::decode_jupiter_rfq_fill;
+use crate::aggregator::{decode_jupiter_rfq_fill, JUPITER_PROGRAM_ID};
 use crate::analysis::analyze_fill;
 use crate::decode::{
     decode_fill_instruction, is_fill_exact_in, read_u8, FILL_ACCOUNT_LABELS,
     FILL_EXACT_IN_ACCOUNT_COUNT, RFQ_V2_PROGRAM_ID,
 };
 use crate::error::FillDecoderError;
-use crate::scanner::scan_for_embedded_fill;
 use crate::types::{FillAnalysis, FillExactInInstruction, FillMints, Side};
 
 /// Solana sysvar pubkey: `Sysvar1nstructions1111111111111111111111111`.
@@ -410,30 +409,42 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
             };
 
             let is_rfq_program = program_id == RFQ_V2_PROGRAM_ID;
-            let is_direct_fill = is_fill_exact_in(&raw.data);
+            let is_jupiter_program = program_id == JUPITER_PROGRAM_ID;
+            let is_direct_fill = is_rfq_program && is_fill_exact_in(&raw.data);
 
-            // Auto-detect fill: either a direct fill_exact_in instruction,
-            // or an embedded fill within a CPI caller (e.g. Jupiter route).
+            // A fill is only trusted from the program that executes it: a direct
+            // fill_exact_in from the RFQ program, an embedded one from Jupiter.
             let fill = if is_direct_fill {
                 decode_fill_instruction(&raw.data)
                     .ok()
                     .and_then(|ix| analyze_fill(&ix).ok().map(|a| (ix, a)))
+            } else if is_jupiter_program {
+                decode_jupiter_rfq_fill(&raw.data)
             } else {
-                // Try IDL-based aggregator decoding first, then heuristic scan.
-                decode_jupiter_rfq_fill(&raw.data).or_else(|| scan_for_embedded_fill(&raw.data))
+                None
             };
 
-            // For embedded fills, locate the 11-account fill_exact_in block
-            // inside the parent (e.g. Jupiter route) instruction's accounts so
-            // we can both read mints from it and label its accounts.
-            let embedded_block_start = if fill.is_some() && !(is_direct_fill && is_rfq_program) {
-                find_embedded_fill_block(&raw.account_indices, &resolve)
+            // An embedded fill needs exactly one RFQ program account and its
+            // 11-account block; otherwise the route is ambiguous or a decoy.
+            let rfq_program_count = raw
+                .account_indices
+                .iter()
+                .filter(|&&idx| resolve(idx).pubkey == RFQ_V2_PROGRAM_ID)
+                .count();
+            let embedded_block_start =
+                if fill.is_some() && !is_direct_fill && rfq_program_count == 1 {
+                    find_embedded_fill_block(&raw.account_indices, &resolve)
+                } else {
+                    None
+                };
+            let fill = if is_direct_fill || embedded_block_start.is_some() {
+                fill
             } else {
                 None
             };
 
             let fill_mints = fill.as_ref().and_then(|(fill_ix, _)| {
-                let block_start = if is_direct_fill && is_rfq_program {
+                let block_start = if is_direct_fill {
                     Some(0)
                 } else {
                     embedded_block_start
