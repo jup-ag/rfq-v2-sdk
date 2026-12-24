@@ -8,6 +8,7 @@ import sys
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import requests
 from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
@@ -378,8 +379,8 @@ async def test_main_checks_its_tools_hides_the_secrets_and_exits_with_an_error(m
     for name in ("MM_AUTH_TOKEN", "MM_MAKER_ID", "SOLANA_RPC_URL", "RFQ_ENDPOINT"):
         monkeypatch.setenv(name, "x")
     monkeypatch.setenv("SOLANA_PRIVATE_KEY", str(Keypair()))
-    monkeypatch.setattr(example, "require_decoder", Mock())
-    monkeypatch.setattr(example, "fetch_token_prices", Mock(return_value=(1, 1)))
+    for name in ("require_decoder", "require_rpc", "fetch_token_prices"):
+        monkeypatch.setattr(example, name, Mock())
     client = AsyncMock()
     client.start_streaming_with_sync.return_value = (AsyncMock(), 1)
     connect = AsyncMock(return_value=client)
@@ -390,6 +391,7 @@ async def test_main_checks_its_tools_hides_the_secrets_and_exits_with_an_error(m
 
     assert await asyncio.wait_for(example.main(), 5) == 1
     example.require_decoder.assert_called_once()
+    example.require_rpc.assert_called_once()
     assert not {"SOLANA_PRIVATE_KEY", "MM_AUTH_TOKEN"} & set(os.environ)
 
 
@@ -501,12 +503,58 @@ async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monk
     assert numbers == list(range(1, 9))
 
 
+async def test_stops_when_the_server_no_longer_answers_our_quotes(monkeypatch):
+    stream = AsyncMock()
+    stream.receive_update_timeout.side_effect = example.StreamTimeoutError("nothing to drain")
+    stream.is_healthy.return_value = False
+    monkeypatch.setattr(example.asyncio, "sleep", AsyncMock())
+    # Without a price we send no quote, so the silence of the first rounds is normal.
+    no_price, price = {USDC: 1.0, SOL: 0.0}, {USDC: 1.0, SOL: 100.0}
+    datapi = _datapi((2, no_price), (3, no_price), (4, price), (5, price))
+    await example.run_quote_stream(stream, 1, "maker", MAKER, datapi, (1, {}), {})
+    assert datapi.fetch_prices.call_count == 3
+    assert stream.send.await_count == 1
+
+
+async def test_stops_with_the_reason_when_the_server_ends_the_quote_stream(monkeypatch):
+    monkeypatch.setattr(example.asyncio, "sleep", AsyncMock())
+
+    async def run(stream, *prices):
+        datapi = _datapi(*prices)
+        await example.run_quote_stream(stream, 1, "maker", MAKER, datapi, (1, {}), {})
+
+    closed = AsyncMock()
+    closed.receive_update_timeout.return_value = None
+    with pytest.raises(RuntimeError, match="closed by server"):
+        await run(closed)
+
+    # The server fails while we ask for new prices, so sending the next quote fails first.
+    failed = AsyncMock()
+    failed.receive_update_timeout.side_effect = [
+        example.StreamTimeoutError("nothing to drain"),
+        RuntimeError("token expired"),
+    ]
+    failed.send.side_effect = RuntimeError("Stream has been closed")
+    with pytest.raises(RuntimeError, match="token expired"):
+        await run(failed, (2, {USDC: 1.0, SOL: 100.0}))
+
+
 def _swap_stream(*updates):
     """A swap stream that gets these updates and is then closed by the server."""
     stream = AsyncMock()
     stream.receive_update_timeout.side_effect = [*updates, None]
     stream.get_stats.return_value = Mock()
     return stream
+
+
+async def test_stops_when_the_server_no_longer_answers_our_pings(monkeypatch):
+    monkeypatch.setattr(example, "PING_INTERVAL_SECS", 0)
+    stream = _swap_stream(example.StreamTimeoutError("no update"))
+    stream.is_healthy.side_effect = [True, False]
+    await example.run_swap_stream(stream, Keypair(), {}, "decode-tx", "rpc")
+    ping = example.keep_alive(SwapMessageType.SWAP_MESSAGE_TYPE_PING)
+    stream.send.assert_awaited_once_with(ping)
+    stream.receive_update_timeout.assert_awaited_once()
 
 
 def _swap(swap_uuid):
@@ -560,3 +608,28 @@ async def test_checks_no_more_swaps_at_once_than_the_limit(monkeypatch):
     stream = _swap_stream(*(_swap(str(i)) for i in range(5)))
     await example.run_swap_stream(stream, Keypair(), {}, "decode-tx", "rpc")
     assert max(counts) == 2
+
+
+def test_refuses_an_rpc_address_that_does_not_work_and_does_not_show_it(monkeypatch):
+    def answer(status, body):
+        response = requests.Response()
+        response.status_code, response._content = status, body
+        return response
+
+    url = "http://127.0.0.1:1/?api-key=SECRET"  # nobody listens on port 1
+    with pytest.raises(SystemExit, match="ConnectionError") as error:
+        example.require_rpc(url)
+    assert "SECRET" not in str(error.value)
+
+    post = Mock()
+    monkeypatch.setattr(example.requests, "post", post)
+    for problem, post.return_value in [
+        ("HTTP 401", answer(401, b"")),
+        ("JSONDecodeError", answer(200, b"<html>")),
+        ("no USDC mint", answer(200, b'{"error": {}}')),
+        ("no USDC mint", answer(200, b'{"result": {"value": [null]}}')),  # another cluster
+    ]:
+        with pytest.raises(SystemExit, match=problem):
+            example.require_rpc(url)
+    post.return_value = answer(200, b'{"result": {"value": [{"data": []}]}}')
+    example.require_rpc(url)

@@ -554,6 +554,8 @@ async fn answer_swap(
     }
 }
 
+/// How long a stream may stay silent before the bot stops
+const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Further swaps wait on the stream until one of these is done
 const MAX_PARALLEL_SWAPS: usize = 64;
 
@@ -584,6 +586,11 @@ async fn run_swap_stream(
     let end_reason = loop {
         // Send periodic pings to keep connection alive
         if last_ping_time.elapsed() >= ping_interval {
+            // The server answers every ping, so a long silence means that nobody is there
+            if !swap_stream.is_healthy(INACTIVITY_TIMEOUT).await {
+                break "the server has gone silent on the swap stream".to_string();
+            }
+
             match swap_stream.send(keep_alive(SwapMessageType::Ping)).await {
                 Ok(_) => {
                     info!("Sent ping to server");
@@ -764,10 +771,7 @@ async fn drain_quote_updates(
             Ok(Some(update)) => {
                 log_quote_update(&update);
             }
-            Ok(None) => {
-                warn!("Quote stream closed by server while draining updates");
-                break;
-            }
+            Ok(None) => return Err(MarketMakerError::streaming("quote stream closed by server")),
             // Timeout — no more pending updates
             Err(MarketMakerError::Timeout(_)) => break,
             Err(e) => return Err(e),
@@ -819,6 +823,12 @@ async fn run_quote_stream(
 
         // Handle any remaining incoming updates
         drain_quote_updates(&mut stream).await?;
+
+        // The server answers every quote, but it may be silent while we have no price to quote
+        let quoting = !lock_books(live_books).is_empty();
+        if quoting && !stream.is_healthy(INACTIVITY_TIMEOUT).await {
+            break "the server has gone silent on the quote stream".to_string();
+        }
 
         // Every quote carries a new price from DatAPI
         let prices = match fetch_token_prices(datapi_client, last_block).await {
@@ -901,7 +911,10 @@ async fn run_quote_stream(
             }
             Ok(None) => break,
             Err(MarketMakerError::Timeout(_)) => continue,
-            Err(_) => break,
+            Err(e) => {
+                error!("Quote stream error: {}", e);
+                break;
+            }
         }
     }
 
@@ -951,6 +964,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_http = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
+    // Otherwise a wrong address would show up only with the first swap
+    let usdc = get_accounts(&rpc_http, &rpc_url, &[SolanaTokens::USDC.to_string()])
+        .await
+        .map_err(|e| format!("SOLANA_RPC_URL does not work: {e}"))?;
+    if usdc[0].is_null() {
+        return Err("SOLANA_RPC_URL does not know the USDC mint, wrong cluster?".into());
+    }
 
     // Fetch initial prices from DatAPI; no fallback prices
     let first_prices = fetch_token_prices(&datapi_client, 0)

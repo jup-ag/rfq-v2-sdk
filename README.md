@@ -69,6 +69,21 @@ The examples check that the block number of the SOL price grows from request to 
 price is. The price of another token comes from its last trade, which can be up to 7 days ago: check its
 `blockId` too before you quote a token that trades rarely.
 
+## Running all day
+
+Both examples exit with code 1 when a stream ends, or when the server no longer answers their pings or
+quotes for 2 minutes. They do not reconnect by themselves. Run them under a tool that starts them again
+after a short pause, such as systemd with `Restart=always` and `RestartSec=5`. Every start opens both
+streams again and asks the server for the last sequence number.
+
+Every start also takes the first prices as they are. So a restart, also an automatic one, ends the pause
+after a price jump. When you see such a pause in the log, check the price. If it is wrong, stop the service
+(`systemctl stop <name>`) until it is right again. Do not only end the example: systemd starts it again,
+and it then accepts the wrong price.
+
+A service does not search `~/.cargo/bin`: for the Python example, set `FILL_DECODER_BIN` to the full path
+of `decode-tx`.
+
 ## SDKs
 
 ### Rust SDK

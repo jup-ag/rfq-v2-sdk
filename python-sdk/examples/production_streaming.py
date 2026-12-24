@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 sys.path.insert(0, _HERE)
 
 import base58  # noqa: E402  pylint: disable=wrong-import-position
+import requests  # noqa: E402
 from solders.keypair import Keypair  # type: ignore[import]  noqa: E402
 from solders.message import to_bytes_versioned  # type: ignore[import]  noqa: E402
 from solders.transaction import VersionedTransaction  # type: ignore[import]  noqa: E402
@@ -338,6 +339,21 @@ def require_decoder(decoder_bin: str) -> None:
         ) from exc
 
 
+def require_rpc(rpc_url: str) -> None:
+    """Exit unless the RPC knows USDC; else a wrong address shows up only with the first swap."""
+    accounts = [[SolanaTokens.USDC], {"encoding": "base64"}]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts", "params": accounts}
+    try:
+        response = requests.post(rpc_url, json=body, timeout=DECODE_TIMEOUT_SECS)
+        result = response.json().get("result") if response.ok else None
+        if result and any(result.get("value") or []):
+            return
+        problem = f"HTTP {response.status_code}, no USDC mint in the answer"
+    except requests.RequestException as exc:
+        problem = type(exc).__name__  # not its text: that shows the URL, which may carry an API key
+    raise SystemExit(f"error: SOLANA_RPC_URL does not work ({problem})")
+
+
 async def decode_transaction(unsigned_tx_base64: str, maker: str, decoder_bin: str, rpc_url: str) -> dict:
     """Run ``decode-tx`` on the transaction; a non-zero exit (e.g. not exclusive) raises."""
     proc = await asyncio.create_subprocess_exec(
@@ -457,6 +473,10 @@ async def run_swap_stream(
         # Send periodic pings to keep the connection alive
         now = asyncio.get_event_loop().time()
         if now - last_ping >= PING_INTERVAL_SECS:
+            # The server answers every ping, so a long silence means that nobody is there.
+            if not await swap_stream.is_healthy():
+                logger.error("The server has gone silent on the swap stream")
+                break
             try:
                 await swap_stream.send(keep_alive(SwapMessageType.SWAP_MESSAGE_TYPE_PING))
                 logger.info("Sent ping to server")
@@ -607,8 +627,7 @@ async def drain_quote_updates(stream) -> None:
         except StreamTimeoutError:
             return
         if update is None:
-            logger.warning("Quote stream closed by server while draining updates")
-            return
+            raise RuntimeError("quote stream closed by server")
         log_quote_update(update)
 
 
@@ -630,6 +649,11 @@ async def run_quote_stream(
         # Also before the first quote: DatAPI needs some seconds to move on from the first prices.
         await asyncio.sleep(10.0)
         await drain_quote_updates(stream)
+
+        # The server answers every quote, but it may be silent while we have no price to quote.
+        if live_books and not await stream.is_healthy():
+            logger.error("The server has gone silent on the quote stream")
+            return
 
         # Every quote carries a new price from DatAPI.
         try:
@@ -680,6 +704,7 @@ async def run_quote_stream(
                 quote_counter += 1
             except Exception as exc:  # noqa: BLE001
                 logger.error("Failed to send %s quote: %s", name, exc)
+                await drain_quote_updates(stream)  # raises with the reason, if the server gave one
                 return
 
             await drain_quote_updates(stream)
@@ -701,6 +726,7 @@ async def main() -> int:
     del os.environ["SOLANA_PRIVATE_KEY"], os.environ["MM_AUTH_TOKEN"]  # not for decode-tx
     decoder_bin = os.environ.get("FILL_DECODER_BIN", "decode-tx")
     require_decoder(decoder_bin)
+    require_rpc(rpc_url)
 
     datapi_url = os.environ.get("DATAPI_URL", "https://datapi.jup.ag")
     if not os.environ.get("DATAPI_URL"):

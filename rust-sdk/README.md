@@ -33,7 +33,7 @@ Required environment variables (the example exits with an error if any is missin
 
 The example checks every price before it quotes it and every swap before it signs it, see "Prices" and
 "Swap signing" in the [root README](../README.md). It has no fallback prices: if the first fetch fails,
-it exits.
+it exits. It does not reconnect by itself: read "Running all day" there before you use it for real trades.
 
 `MarketMakerQuote::builder()` now requires `sequence_number(..)` (it no longer defaults to 1).
 
