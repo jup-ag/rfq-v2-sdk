@@ -15,6 +15,7 @@ export SOLANA_PRIVATE_KEY=<base58 secret key of the maker wallet>
 export MM_AUTH_TOKEN=<JWT issued for your maker>
 export MM_MAKER_ID=<your maker id>
 export SOLANA_RPC_URL=<Solana RPC endpoint>
+export RFQ_ENDPOINT=https://<rfq-endpoint-host>
 cargo run --example production_streaming
 ```
 
@@ -30,9 +31,7 @@ Required environment variables (the example exits with an error if any is missin
 
 `DATAPI_URL` is optional (default `https://datapi.jup.ag`).
 
-Before signing, the example decodes each swap transaction with `fill-decoder` and refuses it unless
-it holds exactly one fill, your key appears only in that fill, the pair and prices match the quotes
-you last sent, and your key is a required signer. It signs only your own signature slot.
+The example checks every swap before it signs it, see "Swap signing" in the [root README](../README.md).
 Prices come from DatAPI with no fallback: if the first fetch fails the example exits, and if a later
 refresh fails it sends no quotes until a fetch succeeds.
 

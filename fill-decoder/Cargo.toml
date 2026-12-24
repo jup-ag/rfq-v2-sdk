@@ -1,6 +1,6 @@
 [package]
 name = "fill-decoder"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Decoder and analysis utilities for RFQ v2 fill_exact_in transactions on Solana"
 authors = ["ioanSL"]

@@ -128,7 +128,7 @@ impl MarketMakerClient {
     /// Start streaming with automatic sequence number synchronization.
     ///
     /// Returns the stream handle and the sequence number the first quote should use.
-    #[instrument(skip(self), fields(maker_id = %maker_id))]
+    #[instrument(skip(self, auth_token), fields(maker_id = %maker_id))]
     pub async fn start_streaming_with_sync(
         &mut self,
         maker_id: String,
@@ -155,7 +155,7 @@ impl MarketMakerClient {
     }
 
     /// Get the last sequence number for a maker (for synchronization before streaming)
-    #[instrument(skip(self), fields(maker_id = %maker_id))]
+    #[instrument(skip(self, auth_token), fields(maker_id = %maker_id))]
     pub async fn get_last_sequence_number(
         &mut self,
         maker_id: String,
@@ -190,7 +190,7 @@ impl MarketMakerClient {
     }
 
     /// Get quotes for a specific token pair
-    #[instrument(skip(self))]
+    #[instrument(skip(self, auth_token))]
     pub async fn get_quotes(
         &mut self,
         token_pair: TokenPair,
@@ -252,7 +252,7 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::{Request, Response, Status};
 
-    /// Minimal mock server implementing GetQuotes and StreamQuotes
+    /// Minimal mock server; `stream_swap` is not implemented
     struct MockService;
 
     #[tonic::async_trait]
@@ -261,7 +261,11 @@ mod tests {
             &self,
             _req: Request<SequenceNumberRequest>,
         ) -> std::result::Result<Response<SequenceNumberResponse>, Status> {
-            unimplemented!()
+            Ok(Response::new(SequenceNumberResponse {
+                last_sequence_number: 7,
+                success: true,
+                message: String::new(),
+            }))
         }
 
         /// Mirrors the ingestion service: the endpoint is authenticated.
@@ -487,5 +491,52 @@ mod tests {
             stream.send(MarketMakerQuote::default()).await.is_err(),
             "sending on a closed stream must fail"
         );
+    }
+
+    /// `#[instrument]` logs every argument that it is not told to skip.
+    #[tokio::test]
+    async fn auth_tokens_do_not_reach_the_log() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        // For all threads: otherwise the tests beside this one switch off our log points
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .init();
+
+        let secret = || "SECRET".to_string();
+        let mut client = setup_test_client_with_auth(Some(&secret())).await;
+        client
+            .get_quotes(TokenPair::sol_usdc(), secret())
+            .await
+            .unwrap();
+        client
+            .start_streaming_with_sync("maker".to_string(), secret())
+            .await
+            .unwrap();
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for call in [
+            "connect_with_config",
+            "get_quotes",
+            "start_streaming_with_sync",
+            "get_last_sequence_number",
+        ] {
+            assert!(log.contains(call), "{call}: {log}");
+        }
+        assert!(!log.contains("SECRET"), "{log}");
     }
 }

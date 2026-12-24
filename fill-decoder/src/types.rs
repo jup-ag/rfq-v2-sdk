@@ -73,7 +73,7 @@ pub struct FillAccounts {
 pub struct FillAnalysis {
     /// Side the taker is on.
     pub taker_side: Side,
-    /// Exact input amount (atoms) the taker supplied.
+    /// Input of the fill (atoms) as far as the route tells it, before a platform fee; 0 = unknown.
     pub amount_in_atoms: u64,
     /// Computed output amount (atoms) the taker would receive.
     pub amount_out_atoms: u64,
@@ -81,7 +81,8 @@ pub struct FillAnalysis {
     pub vwap_ticks: u64,
     /// How many of the provided levels were (partially) consumed.
     pub levels_consumed: usize,
-    /// Total lots filled across all levels.
+    /// Total lots filled across all levels; 0 = the transaction does not tell the size, or buys
+    /// nothing, so count every listed level.
     pub total_lots_filled: u64,
     /// Input amount actually spent (may be less than `amount_in_atoms`
     /// if the last level could not be fully consumed).

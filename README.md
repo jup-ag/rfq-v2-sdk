@@ -34,9 +34,24 @@ and pass that file to `protoc --descriptor_set_in=market_maker.protoset`.
 ## Swap signing
 
 Both examples check every swap before they sign it. The transaction must hold exactly one RFQ fill,
-your key must appear only in that fill as its fill authority, and the pair, prices and size must
-match the quotes you last sent. They then sign only your own signature slot. The checks use
-[`fill-decoder`](fill-decoder) (the Python example calls its `decode-tx` CLI).
+your key must appear only in that fill as its fill authority, somebody else must pay the transaction
+fee, and the pair, prices and size must match the quote you last sent. That quote must not be older
+than 30 seconds, and its volume is signed only once until your next quote replaces it. The examples
+then sign only your own signature slot. The checks use [`fill-decoder`](fill-decoder) (the Python
+example calls its `decode-tx` CLI).
+
+What to know before you run them with real money:
+
+- The volume is counted per side of a quote, not per price level. Many small swaps can together take
+  the whole side at your best price.
+- Some transactions do not tell the size of the trade, for example when your trade is a later step of a
+  route. Every level they list then counts as sold, usually the whole side. So such a swap is usually
+  signed only on a quote that has sold nothing on that side yet, and it uses up that side of that quote.
+- A swap counts when it is signed, even if it never reaches the chain. Your next quote starts from zero.
+- The price of a swap can be up to 0.01 % worse for you than your quote, because the server rounds prices.
+- The examples believe what your Solana RPC says about address lookup tables. Use a provider you trust.
+- Keep the clock of your machine in sync. When it is more than 5 seconds behind, good swaps are refused.
+  When it is ahead, the examples sign swaps that stay valid for longer.
 
 ## SDKs
 

@@ -78,8 +78,6 @@ const TAKER: &str = "B8ttfFCJRyJivDLn19Q6uvndVCssTwkokLAgz22vyo1Q";
 
 // route_v2 discriminator (jupiter_aggregator.json).
 const ROUTE_V2_DISCRIMINATOR: [u8; 8] = [187, 100, 250, 204, 49, 196, 175, 20];
-// fill_exact_in discriminator (rfq_v2.json).
-const FILL_EXACT_IN_DISCRIMINATOR: [u8; 8] = [222, 208, 6, 209, 154, 163, 54, 94];
 // Swap::JupiterRfqV2 enum tag in the aggregator's `Swap` enum.
 const SWAP_TAG_JUPITER_RFQ_V2: u8 = 120;
 
@@ -121,17 +119,13 @@ fn taker_quote_token_account() -> Pubkey {
     Pubkey::new_from_array([0x22; 32])
 }
 
-/// Borsh-encode the `fill_exact_in` payload that Jupiter carries as the
-/// `fill_data: bytes` of a `JupiterRfqV2` route step:
+/// Borsh-encode the params that Jupiter carries as the `fill_data: bytes` of a
+/// `JupiterRfqV2` route step:
 ///
-///   FILL_DISCRIMINATOR(8) | taker_side(1) | amount_in_atoms(8) | params
-///   params = expire_at(8) | tick_size_qpb(8) | lot_size_base(8)
+///   expire_at(8) | tick_size_qpb(8) | lot_size_base(8)
 ///            | levels: u32 len + N * (px_ticks u64, qty_lots u64)
 fn encode_fill_data(spec: &FillSpec) -> Vec<u8> {
     let mut d = Vec::new();
-    d.extend_from_slice(&FILL_EXACT_IN_DISCRIMINATOR);
-    d.push(spec.side as u8);
-    d.extend_from_slice(&spec.amount_in_atoms.to_le_bytes());
     d.extend_from_slice(&spec.expire_at.to_le_bytes());
     d.extend_from_slice(&spec.tick_size_qpb.to_le_bytes());
     d.extend_from_slice(&spec.lot_size_base.to_le_bytes());
