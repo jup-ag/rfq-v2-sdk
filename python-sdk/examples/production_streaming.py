@@ -18,7 +18,7 @@ import os
 import subprocess
 import sys
 import time
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 # Make ``rfq_sdk`` and ``rfq_sdk.protos`` importable when run directly from the repo
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -92,8 +92,11 @@ VOLUME_TIERS: List[Tuple[int, int]] = [
 
 # A price that moved further than this since the last good one is not quoted.
 MAX_PRICE_JUMP_PERCENT = 10
-# Short so a slow decode cannot starve the swap loop's pings.
+# Jupiter wants a swap back within 10 s.
 DECODE_TIMEOUT_SECS = 5
+PING_INTERVAL_SECS = 10
+# Further swaps wait on the stream until one of these is done; each one runs a process.
+MAX_PARALLEL_SWAPS = 64
 # Absorbs the server rounding our price to ticks; never taken from the transaction.
 PRICE_TOLERANCE_BP = 1
 # How long our quotes are valid, and so the oldest quote we sign a swap on.
@@ -403,38 +406,67 @@ async def process_and_sign_transaction(
 # Swap stream handling
 # ---------------------------------------------------------------------------
 
+def keep_alive(message_type: int) -> MarketMakerSwap:
+    """A ping or a pong."""
+    return MarketMakerSwap(message_type=message_type, swap_uuid="", signed_transaction="")
+
+
+async def answer_swap(
+    swap_stream,
+    swap_uuid: str,
+    unsigned_tx: str,
+    keypair: Keypair,
+    live_books: LiveBooks,
+    decoder_bin: str,
+    rpc_url: str,
+) -> None:
+    """Check, sign and send back one swap."""
+    try:
+        signed_tx = await process_and_sign_transaction(
+            swap_uuid, unsigned_tx, keypair, live_books, decoder_bin, rpc_url
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Refusing to sign swap %s: %s", swap_uuid, exc)
+        return
+    try:
+        await swap_stream.send(MarketMakerSwap(
+            message_type=SwapMessageType.SWAP_MESSAGE_TYPE_SWAP_SUBMIT,
+            swap_uuid=swap_uuid,
+            signed_transaction=signed_tx,
+        ))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to send signed tx: %s", exc)
+
+
 async def run_swap_stream(
     swap_stream,
     keypair: Keypair,
-    stream_config: StreamConfig,
     live_books: LiveBooks,
     decoder_bin: str,
     rpc_url: str,
 ) -> None:
     """Run the swap streaming loop. Mirrors Rust ``run_swap_stream``."""
     swap_count = 0
-    health_check_counter = 0
+    # One task per swap, so that a slow decode holds up no other swap.
+    answers: Set[asyncio.Task] = set()
     last_ping = asyncio.get_event_loop().time()
-    ping_interval = 10.0
 
     logger.info("Swap stream started with keep-alive monitoring")
 
     while True:
         # Send periodic pings to keep the connection alive
         now = asyncio.get_event_loop().time()
-        if now - last_ping >= ping_interval:
-            ping = MarketMakerSwap(
-                message_type=SwapMessageType.SWAP_MESSAGE_TYPE_PING,
-                swap_uuid="",
-                signed_transaction="",
-            )
+        if now - last_ping >= PING_INTERVAL_SECS:
             try:
-                await swap_stream.send(ping)
+                await swap_stream.send(keep_alive(SwapMessageType.SWAP_MESSAGE_TYPE_PING))
                 logger.info("Sent ping to server")
                 last_ping = now
             except Exception as exc:  # noqa: BLE001
                 logger.error("Failed to send ping: %s", exc)
                 break
+
+        if len(answers) >= MAX_PARALLEL_SWAPS:
+            await asyncio.wait(answers, return_when=asyncio.FIRST_COMPLETED)
 
         # Receive updates with a short timeout
         try:
@@ -446,7 +478,9 @@ async def run_swap_stream(
             logger.warning("Swap stream closed by server")
             break
 
-        health_check_counter += 1
+        if update.message_type == SwapMessageType.SWAP_MESSAGE_TYPE_PING:
+            await swap_stream.send(keep_alive(SwapMessageType.SWAP_MESSAGE_TYPE_PONG))
+            continue
 
         if swap_helpers.is_pong(update):
             logger.info("Received pong from server")
@@ -477,33 +511,16 @@ async def run_swap_stream(
             swap_uuid, unsigned_tx = details
             swap_count += 1
             logger.info("Swap #%d: %s", swap_count, swap_uuid)
-            try:
-                signed_tx = await process_and_sign_transaction(
-                    swap_uuid, unsigned_tx, keypair, live_books, decoder_bin, rpc_url
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Refusing to sign swap %s: %s", swap_uuid, exc)
-                continue
-            outbound = MarketMakerSwap(
-                message_type=SwapMessageType.SWAP_MESSAGE_TYPE_SWAP_SUBMIT,
-                swap_uuid=swap_uuid,
-                signed_transaction=signed_tx,
-            )
-            try:
-                await swap_stream.send(outbound)
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Failed to send signed tx: %s", exc)
-                break
+            answer = asyncio.create_task(answer_swap(
+                swap_stream, swap_uuid, unsigned_tx, keypair, live_books, decoder_bin, rpc_url
+            ))
+            answers.add(answer)  # asyncio itself does not keep a running task alive
+            answer.add_done_callback(answers.discard)
         else:
             logger.info(
                 "Received other swap update type: %s",
                 swap_helpers.update_type_description(update),
             )
-
-        if health_check_counter >= 10:
-            if not await swap_stream.is_healthy(stream_config):
-                logger.warning("Swap stream health check failed - possible connection issue")
-            health_check_counter = 0
 
     logger.info("Swap stream completed: %d swaps processed", swap_count)
     final_stats = await swap_stream.get_stats()
@@ -735,7 +752,7 @@ async def main() -> int:
             )
         ),
         asyncio.create_task(
-            run_swap_stream(swap_stream, keypair, stream_config, live_books, decoder_bin, rpc_url)
+            run_swap_stream(swap_stream, keypair, live_books, decoder_bin, rpc_url)
         ),
     }
     try:

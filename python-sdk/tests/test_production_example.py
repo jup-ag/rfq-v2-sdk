@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 
 import production_streaming as example  # noqa: E402
 from helpers.datapi import DatapiClient, TokenPriceData  # noqa: E402
+from rfq_sdk import SwapMessageType, SwapUpdate  # noqa: E402
 
 MAKER = "MakerPubkey1111111111111111111111111111111111"
 SOL, USDC = example.SolanaTokens.SOL, example.SolanaTokens.USDC
@@ -498,3 +499,64 @@ async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monk
         )
     assert seen == [{}] + [kept for _, kept in rounds]
     assert numbers == list(range(1, 9))
+
+
+def _swap_stream(*updates):
+    """A swap stream that gets these updates and is then closed by the server."""
+    stream = AsyncMock()
+    stream.receive_update_timeout.side_effect = [*updates, None]
+    stream.get_stats.return_value = Mock()
+    return stream
+
+
+def _swap(swap_uuid):
+    available = SwapMessageType.SWAP_MESSAGE_TYPE_SWAP_AVAILABLE
+    return SwapUpdate(message_type=available, swap_uuid=swap_uuid, unsigned_transaction="tx")
+
+
+async def test_a_slow_swap_holds_up_nothing_else(monkeypatch):
+    slow_decode = asyncio.Event()
+
+    async def sign(swap_uuid, *_):
+        if swap_uuid == "slow":
+            await slow_decode.wait()
+        if swap_uuid == "bad":
+            raise RuntimeError("fill price is below our ask")
+        return f"signed {swap_uuid}"
+
+    monkeypatch.setattr(example, "process_and_sign_transaction", sign)
+    ping = SwapUpdate(message_type=SwapMessageType.SWAP_MESSAGE_TYPE_PING)
+    stream = _swap_stream(_swap("slow"), _swap("bad"), _swap("good"), ping)
+    swap_loop = example.run_swap_stream(stream, Keypair(), {}, "decode-tx", "rpc")
+    await asyncio.wait_for(swap_loop, timeout=5)
+    await asyncio.sleep(0)
+
+    submit, pong = (
+        SwapMessageType.SWAP_MESSAGE_TYPE_SWAP_SUBMIT,
+        SwapMessageType.SWAP_MESSAGE_TYPE_PONG,
+    )
+
+    def sent():
+        messages = (call.args[0] for call in stream.send.await_args_list)
+        return sorted((m.message_type, m.swap_uuid, m.signed_transaction) for m in messages)
+
+    assert sent() == [(pong, "", ""), (submit, "good", "signed good")]
+    slow_decode.set()
+    await asyncio.sleep(0.01)
+    assert sent()[-1] == (submit, "slow", "signed slow")
+
+
+async def test_checks_no_more_swaps_at_once_than_the_limit(monkeypatch):
+    running, counts = set(), []
+
+    async def sign(swap_uuid, *_):
+        running.add(swap_uuid)
+        counts.append(len(running))
+        await asyncio.sleep(0.01)
+        running.remove(swap_uuid)
+
+    monkeypatch.setattr(example, "process_and_sign_transaction", sign)
+    monkeypatch.setattr(example, "MAX_PARALLEL_SWAPS", 2)
+    stream = _swap_stream(*(_swap(str(i)) for i in range(5)))
+    await example.run_swap_stream(stream, Keypair(), {}, "decode-tx", "rpc")
+    assert max(counts) == 2
