@@ -105,7 +105,7 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))?;
+        .map_err(|e| format!("HTTP request failed: {:?}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("RPC returned HTTP {}", resp.status()));
@@ -114,7 +114,7 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
     let rpc_resp: rpc::Response<rpc::TransactionResult> = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse RPC response: {}", e.without_url()))?;
+        .map_err(|e| format!("Failed to parse RPC response: {:?}", e.without_url()))?;
 
     if let Some(err) = rpc_resp.error {
         return Err(format!("RPC error ({}): {}", err.code, err.message));
@@ -170,7 +170,7 @@ async fn request_lookup_tables(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))?;
+        .map_err(|e| format!("HTTP request failed: {:?}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("RPC returned HTTP {}", resp.status()));
@@ -179,7 +179,7 @@ async fn request_lookup_tables(
     let rpc_resp: rpc::Response<rpc::AccountsResult> = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse RPC response: {}", e.without_url()))?;
+        .map_err(|e| format!("Failed to parse RPC response: {:?}", e.without_url()))?;
 
     if let Some(err) = rpc_resp.error {
         return Err(format!("RPC error ({}): {}", err.code, err.message));

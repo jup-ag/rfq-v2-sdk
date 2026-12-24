@@ -44,9 +44,6 @@ impl MarketMakerClient {
     pub async fn connect_with_config(config: ClientConfig) -> Result<Self> {
         info!("Connecting to RFQv2 service at {}", config.endpoint);
 
-        // Ensure a rustls CryptoProvider is available for TLS connections
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let timeout = Duration::from_secs(config.timeout_secs);
         let mut endpoint = Endpoint::try_from(config.endpoint.clone())
             .map_err(|e| MarketMakerError::configuration(format!("Invalid endpoint: {}", e)))?
