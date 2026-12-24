@@ -46,7 +46,8 @@ python examples/production_streaming.py
 ```
 
 All of the above are required; the example exits with an error if one is missing. It refuses to
-sign any swap that is not a single fill against its own live quotes.
+sign any swap that is not a single fill against its own live quotes. Run the `cargo install` line
+again after every update of this repo: the example does not start with a `decode-tx` before 0.2.0.
 
 ## Tests
 

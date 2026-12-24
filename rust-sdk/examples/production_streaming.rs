@@ -37,7 +37,8 @@ const PRICE_IMPROVEMENT_BP: u64 = 7; // 7 BPS improvement per side
 
 /// Volume tiers for SOL trading with corresponding spread in basis points
 /// Format: (volume_in_lamports, spread_basis_points)
-/// Spreads must exceed twice the price improvement, otherwise the book is crossed
+/// Spreads must exceed twice the sum of price improvement and price tolerance (here 16 BPS),
+/// otherwise a customer can buy from us and sell back to us at a profit
 const VOLUME_TIERS: &[(u64, u64)] = &[
     (SOL_SCALE, 20),        // 1 SOL - 20 BPS spread
     (10 * SOL_SCALE, 25),   // 10 SOL - 25 BPS spread
@@ -112,6 +113,9 @@ struct LiveBook {
     base_decimals: u32,
     bids: Vec<PriceLevel>,
     asks: Vec<PriceLevel>,
+    sent_at: u64,
+    /// Base atoms signed since the quote was sent: [taker buys, taker sells]
+    signed: [u128; 2],
 }
 
 impl LiveBook {
@@ -123,17 +127,22 @@ impl LiveBook {
             base_decimals: pair.base_token.decimals,
             bids: quote.bid_levels.clone(),
             asks: quote.ask_levels.clone(),
+            sent_at: now_secs(),
+            signed: [0; 2],
         }
     }
 }
 
-/// 30 s quote expiry (builder default) plus 5 s of clock slack
-const MAX_FILL_EXPIRY_SECS: u64 = 35;
+/// How long our quotes are valid, and so the oldest quote we sign a swap on
+const QUOTE_EXPIRY_SECS: u64 = 30;
+/// Our quote expiry plus 5 s of clock slack
+const MAX_FILL_EXPIRY_SECS: u64 = QUOTE_EXPIRY_SECS + 5;
 /// Absorbs the server rounding our price to ticks; never taken from the transaction
 const PRICE_TOLERANCE_BP: u128 = 1;
 const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
 
-/// Shared between the quote loop (writer) and the swap loop (reader)
+/// Shared between the quote loop, which replaces the books, and the swap loop, which counts what
+/// it signs
 type LiveBooks = Arc<Mutex<Vec<LiveBook>>>;
 
 fn lock_books(books: &LiveBooks) -> std::sync::MutexGuard<'_, Vec<LiveBook>> {
@@ -153,11 +162,12 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Decide whether `maker` may sign this transaction. Returns the refusal reason otherwise.
+/// Decide whether `maker` may sign this transaction, and count its volume against our quote.
+/// Returns the refusal reason otherwise.
 fn check_fill_policy(
     msg: &DecodedMessage,
     maker: &str,
-    books: &[LiveBook],
+    books: &mut [LiveBook],
     now: u64,
 ) -> Result<(), String> {
     if msg
@@ -172,7 +182,7 @@ fn check_fill_policy(
         .instructions
         .iter()
         .filter_map(|ix| ix.fill.as_ref().map(|fill| (ix, fill)));
-    let (Some((ix, (fill, _))), None) = (fills.next(), fills.next()) else {
+    let (Some((ix, (fill, analysis))), None) = (fills.next(), fills.next()) else {
         return Err("expected exactly one fill instruction".to_string());
     };
 
@@ -201,16 +211,54 @@ fn check_fill_policy(
         return Err("fill mints could not be resolved".to_string());
     }
     let book = books
-        .iter()
+        .iter_mut()
         .find(|b| b.base_mint == mints.base_mint && b.quote_mint == mints.quote_mint)
         .ok_or_else(|| format!("not quoting {}/{}", mints.base_mint, mints.quote_mint))?;
 
+    // A quote from the future is expired too: our clock was set back, so its age is unknown
+    if !(book.sent_at..=book.sent_at + QUOTE_EXPIRY_SECS).contains(&now) {
+        return Err("our last quote has expired".to_string());
+    }
+
     check_fill_levels(fill, book)?;
 
+    // The first signer pays the transaction fee, and that must not be us
     let required = usize::from(msg.header.num_required_signatures);
-    if !msg.account_keys.iter().take(required).any(|k| k == maker) {
+    let mut signers = msg.account_keys.iter().take(required);
+    if signers.next().is_some_and(|payer| payer == maker) {
+        return Err("maker key is the fee payer".to_string());
+    }
+    if !signers.any(|k| k == maker) {
         return Err("maker key is not a required signer".to_string());
     }
+
+    count_fill_volume(fill, analysis, book)
+}
+
+/// Count the fill against the volume of our quote, so that no quote is sold more than once
+fn count_fill_volume(
+    fill: &fill_decoder::FillExactInInstruction,
+    analysis: &fill_decoder::FillAnalysis,
+    book: &mut LiveBook,
+) -> Result<(), String> {
+    let ours = match fill.taker_side {
+        Side::Bid => &book.asks,
+        Side::Ask => &book.bids,
+    };
+    let quoted: u128 = ours.iter().map(|l| u128::from(l.volume)).sum();
+    let mut lots = u128::from(analysis.total_lots_filled);
+    if lots == 0 {
+        // shortcut: the transaction does not tell the size of the trade, so count every level it
+        // lists, often our whole side. If you get many such swaps, give them their own counter
+        let listed = &fill.params.levels;
+        lots = listed.iter().map(|l| u128::from(l.qty_lots)).sum();
+    }
+    let signed = &mut book.signed[fill.taker_side as usize];
+    let total = *signed + lots * u128::from(fill.params.lot_size_base);
+    if total > quoted {
+        return Err("our quoted volume is used up".to_string());
+    }
+    *signed = total;
     Ok(())
 }
 
@@ -250,8 +298,7 @@ fn check_fill_levels(
         let price = u128::from(level.px_ticks)
             .checked_mul(u128::from(fill.params.tick_size_qpb))
             .and_then(|v| v.checked_mul(base_unit))
-            .map(|v| v / lot_size)
-            .ok_or(OVERFLOW)?;
+            .ok_or(OVERFLOW)?; // still times lot_size: dividing would round in the taker's favour
         let mut need = u128::from(level.qty_lots) * lot_size;
 
         while need > 0 {
@@ -265,15 +312,16 @@ fn check_fill_levels(
             let fill_scaled = price.checked_mul(bp_scale).ok_or(OVERFLOW)?;
             let acceptable = match fill.taker_side {
                 Side::Bid => our_price
-                    .checked_mul(bp_scale - PRICE_TOLERANCE_BP)
+                    .checked_mul((bp_scale - PRICE_TOLERANCE_BP) * lot_size)
                     .is_some_and(|floor| fill_scaled >= floor),
                 Side::Ask => our_price
-                    .checked_mul(bp_scale + PRICE_TOLERANCE_BP)
+                    .checked_mul((bp_scale + PRICE_TOLERANCE_BP) * lot_size)
                     .is_some_and(|cap| fill_scaled <= cap),
             };
             if !acceptable {
                 return Err(format!(
-                    "fill price {price} is worse for us than our live price {our_price}"
+                    "fill price {} is worse for us than our live price {our_price}",
+                    price / lot_size
                 ));
             }
 
@@ -356,13 +404,6 @@ async fn process_and_sign_transaction(
     }
 
     let maker = keypair.pubkey();
-    check_fill_policy(
-        &decoded.message,
-        &maker.to_string(),
-        &lock_books(live_books),
-        now_secs(),
-    )?;
-
     let mut transaction: VersionedTransaction =
         bincode::deserialize(&BASE64_STANDARD.decode(unsigned_tx_base64)?)?;
     let required = usize::from(transaction.message.header().num_required_signatures);
@@ -372,11 +413,19 @@ async fn process_and_sign_transaction(
         .get(..required)
         .and_then(|signers| signers.iter().position(|key| *key == maker))
         .ok_or("maker key is not a required signer")?;
-    let signature = keypair.sign_message(&transaction.message.serialize());
-    *transaction
+    let signature = transaction
         .signatures
         .get_mut(slot)
-        .ok_or("transaction has no signature slot for the maker")? = signature;
+        .ok_or("transaction has no signature slot for the maker")?;
+
+    // Last, because it counts the swap against our quote
+    check_fill_policy(
+        &decoded.message,
+        &maker.to_string(),
+        &mut lock_books(live_books),
+        now_secs(),
+    )?;
+    *signature = keypair.sign_message(&transaction.message.serialize());
 
     let signed_tx_base64 = BASE64_STANDARD.encode(bincode::serialize(&transaction)?);
     info!("Transaction verified, signed and encoded successfully");
@@ -708,7 +757,7 @@ async fn run_quote_stream(
             .maker_id(maker_id)
             .sol_usdc_pair()
             .sequence_number(next_sequence)
-            .expiry_time_secs(60)
+            .expiry_time_secs(QUOTE_EXPIRY_SECS)
             .maker_address(maker_address.to_string())
             .lot_size_base(10u64.pow(3));
 
@@ -749,7 +798,7 @@ async fn run_quote_stream(
             .maker_id(maker_id)
             .token_pair(spl_pair.clone())
             .sequence_number(next_sequence)
-            .expiry_time_secs(60)
+            .expiry_time_secs(QUOTE_EXPIRY_SECS)
             .maker_address(maker_address.to_string())
             .lot_size_base(10u64.pow(SPL_TOKEN_DECIMALS - PRICE_DECIMALS)); // 10^(base_decimals - quote_decimals)
 
@@ -933,6 +982,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_sdk::{
+        hash::Hash,
+        instruction::{AccountMeta, Instruction},
+        message::{v0, VersionedMessage},
+        pubkey::Pubkey,
+        signature::Signature,
+    };
 
     // Real mainnet fill from fill-decoder's tests: the taker sells 4 lots (4 MCT) at
     // 199_990 ticks (tick 1, lot 1_000_000, base decimals 6). Maker 917Y... signs in slot 1;
@@ -965,11 +1021,13 @@ mod tests {
             base_decimals: SPL_TOKEN_DECIMALS,
             bids: levels.clone(),
             asks: levels,
+            sent_at: NOW,
+            signed: [0; 2],
         }]
     }
 
     fn check(msg: &DecodedMessage, books: &[LiveBook]) -> Result<(), String> {
-        check_fill_policy(msg, MAKER, books, NOW)
+        check_fill_policy(msg, MAKER, &mut books.to_vec(), NOW)
     }
 
     fn fill_mut(msg: &mut DecodedMessage) -> &mut fill_decoder::FillExactInInstruction {
@@ -983,16 +1041,19 @@ mod tests {
 
     #[test]
     fn signs_fill_matching_live_levels() {
-        let result = check(&decoded_fill_tx(), &book(&[(FILL_LOTS_IN_ATOMS, 199_990)]));
-        assert_eq!(result, Ok(()));
+        let live = book(&[(FILL_LOTS_IN_ATOMS, 199_990), (1, 100_000)]);
+        assert_eq!(check(&decoded_fill_tx(), &live), Ok(()));
     }
 
     #[test]
     fn signs_taker_bid_fill_matching_live_asks() {
         let mut msg = decoded_fill_tx();
-        fill_mut(&mut msg).taker_side = Side::Bid;
-        let result = check(&msg, &book(&[(FILL_LOTS_IN_ATOMS, 199_990)]));
-        assert_eq!(result, Ok(()));
+        let fill = fill_mut(&mut msg);
+        fill.taker_side = Side::Bid;
+        fill.params.tick_size_qpb = 10;
+        fill.params.levels[0].px_ticks = 19_999;
+        let live = book(&[(FILL_LOTS_IN_ATOMS, 199_990), (1, 300_000)]);
+        assert_eq!(check(&msg, &live), Ok(()));
     }
 
     #[test]
@@ -1010,12 +1071,83 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_second_level_at_the_price_of_the_first_tier() {
+        let mut msg = decoded_fill_tx();
+        fill_mut(&mut msg).params.levels.extend_from_within(..);
+        let live = book(&[(FILL_LOTS_IN_ATOMS, 199_990), (FILL_LOTS_IN_ATOMS, 100_000)]);
+        assert!(check(&msg, &live).unwrap_err().contains("price"));
+    }
+
+    #[test]
     fn refuses_fill_larger_than_live_volume() {
         let result = check(
             &decoded_fill_tx(),
             &book(&[(FILL_LOTS_IN_ATOMS - 1, 199_990)]),
         );
         assert!(result.unwrap_err().contains("volume"));
+    }
+
+    #[test]
+    fn counts_the_traded_size_and_not_the_listed_level() {
+        // The real transaction lists 1000 MCT and trades 4 MCT.
+        let msg = decoded_fill_tx();
+        let mut live = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]);
+        for _ in 0..250 {
+            assert_eq!(check_fill_policy(&msg, MAKER, &mut live, NOW), Ok(()));
+        }
+        let result = check_fill_policy(&msg, MAKER, &mut live, NOW);
+        assert!(result.unwrap_err().contains("used up"));
+    }
+
+    #[test]
+    fn counts_every_listed_level_when_the_size_is_unknown() {
+        let mut msg = decoded_fill_tx();
+        for ix in &mut msg.instructions {
+            if let Some((fill, analysis)) = &mut ix.fill {
+                analysis.total_lots_filled = 0;
+                fill.params.levels.extend_from_within(..); // two levels
+            }
+        }
+        let mut live = book(&[(3 * FILL_LOTS_IN_ATOMS, 199_990)]);
+        assert_eq!(check_fill_policy(&msg, MAKER, &mut live, NOW), Ok(()));
+        let result = check_fill_policy(&msg, MAKER, &mut live, NOW);
+        assert!(result.unwrap_err().contains("used up"));
+        // A refused swap does not count.
+        assert_eq!(live[0].signed, [0, 2 * u128::from(FILL_LOTS_IN_ATOMS)]);
+
+        // The other side of the book is counted on its own.
+        fill_mut(&mut msg).taker_side = Side::Bid;
+        assert_eq!(check_fill_policy(&msg, MAKER, &mut live, NOW), Ok(()));
+    }
+
+    #[test]
+    fn refuses_a_swap_on_an_expired_quote() {
+        let msg = decoded_fill_tx();
+        let mut live = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]);
+        let mut at = |now| check_fill_policy(&msg, MAKER, &mut live, now);
+        let expiry = NOW + QUOTE_EXPIRY_SECS;
+        assert_eq!(at(expiry), Ok(()));
+        assert!(at(expiry + 1).unwrap_err().contains("expired"));
+        assert!(at(NOW - 1).unwrap_err().contains("expired")); // our clock was set back
+    }
+
+    #[test]
+    fn refuses_when_our_signature_is_not_required() {
+        let mut msg = decoded_fill_tx();
+        msg.header.num_required_signatures = 1;
+        let result = check(&msg, &book(&[(FILL_LOTS_IN_ATOMS, 199_990)]));
+        assert!(result.unwrap_err().contains("required signer"));
+    }
+
+    #[test]
+    fn price_is_not_rounded_in_the_takers_favour() {
+        let mut msg = decoded_fill_tx();
+        let params = &mut fill_mut(&mut msg).params;
+        params.lot_size_base = 10_000_000;
+        params.levels[0].px_ticks = 209; // price 20.9, our bid is 20
+        params.levels[0].qty_lots = 1;
+        let result = check(&msg, &book(&[(FILL_LOTS_IN_ATOMS, 20)]));
+        assert!(result.unwrap_err().contains("price"));
     }
 
     #[test]
@@ -1046,7 +1178,8 @@ mod tests {
         let live = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]);
         assert!(check(&msg, &live).unwrap_err().contains("expire"));
 
-        fill_mut(&mut msg).params.expire_at = NOW + MAX_FILL_EXPIRY_SECS;
+        // The server copies the lifetime of our quote, and its clock may be ahead of ours
+        fill_mut(&mut msg).params.expire_at = NOW + QUOTE_EXPIRY_SECS + 5;
         assert_eq!(check(&msg, &live), Ok(()));
     }
 
@@ -1055,17 +1188,20 @@ mod tests {
         let mut msg = decoded_fill_tx();
         let mut advance_nonce = msg.instructions[0].clone();
         advance_nonce.program_id = SYSTEM_PROGRAM_ID.to_string();
-        advance_nonce.data = vec![4, 0, 0, 0];
+        advance_nonce.data = vec![4, 0, 0, 0, 1];
         msg.instructions.insert(0, advance_nonce);
-        let result = check(&msg, &book(&[(FILL_LOTS_IN_ATOMS, 199_990)]));
-        assert!(result.unwrap_err().contains("nonce"));
+        let live = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]);
+        assert!(check(&msg, &live).unwrap_err().contains("nonce"));
+
+        msg.instructions[0].data[0] = 2; // a transfer, for example to wrap SOL
+        assert_eq!(check(&msg, &live), Ok(()));
     }
 
     #[test]
     fn refuses_fill_for_a_different_maker_key() {
         let other = Keypair::new().pubkey().to_string();
-        let live = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]);
-        let result = check_fill_policy(&decoded_fill_tx(), &other, &live, NOW);
+        let mut live = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]);
+        let result = check_fill_policy(&decoded_fill_tx(), &other, &mut live, NOW);
         assert!(result.unwrap_err().contains("exclusive"));
     }
 
@@ -1096,5 +1232,141 @@ mod tests {
             assert!(bid.price < ask.price, "crossed: {bid:?} vs {ask:?}");
         }
         assert!(min_bid < max_ask);
+    }
+
+    /// An unsigned swap with `fills` direct RFQ fills on SOL
+    #[derive(Clone, Copy)]
+    struct Swap {
+        taker: Pubkey,
+        maker: Pubkey,
+        payer: Pubkey,
+        quote_mint: &'static str,
+        side: Side,
+        px_ticks: u64,
+        lots: u64,
+        lot_size: u64,
+        fills: usize,
+    }
+
+    impl Swap {
+        fn to_base64(self) -> String {
+            let key = |s: &str| s.parse::<Pubkey>().unwrap();
+            let token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+            let mut accounts = vec![
+                AccountMeta::new(self.taker, true),
+                AccountMeta::new_readonly(self.maker, true),
+            ];
+            accounts.extend((0..4).map(|_| AccountMeta::new(Pubkey::new_unique(), false)));
+            for readonly in [
+                SolanaTokens::SOL,
+                self.quote_mint,
+                token_program,
+                token_program,
+                "Sysvar1nstructions1111111111111111111111111",
+            ] {
+                accounts.push(AccountMeta::new_readonly(key(readonly), false));
+            }
+            // discriminator | side | amount in | expiry | tick | lot | levels
+            let mut data = vec![222, 208, 6, 209, 154, 163, 54, 94, self.side as u8];
+            for value in [1, now_secs() + 10, 1, self.lot_size] {
+                data.extend_from_slice(&u64::to_le_bytes(value));
+            }
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&self.px_ticks.to_le_bytes());
+            data.extend_from_slice(&self.lots.to_le_bytes());
+
+            let fill = Instruction {
+                program_id: key(fill_decoder::RFQ_V2_PROGRAM_ID),
+                accounts,
+                data,
+            };
+            let instructions = vec![fill; self.fills];
+            let message =
+                v0::Message::try_compile(&self.payer, &instructions, &[], Hash::default()).unwrap();
+            let transaction = VersionedTransaction {
+                signatures: vec![Signature::default(); 2],
+                message: VersionedMessage::V0(message),
+            };
+            BASE64_STANDARD.encode(bincode::serialize(&transaction).unwrap())
+        }
+    }
+
+    /// Runs the real signing function; every refusal below would otherwise move our money.
+    #[tokio::test]
+    async fn signs_only_our_slot_and_only_a_fill_of_our_live_quote() {
+        let quote = MarketMakerQuote::builder()
+            .maker_id("maker")
+            .sol_usdc_pair()
+            .sequence_number(1)
+            .maker_address("address".to_string())
+            .lot_size_base(1000)
+            .bid_level(SOL_SCALE, 99_970_000)
+            .ask_level(2 * SOL_SCALE, 100_030_000)
+            .build()
+            .unwrap();
+        let (keypair, taker) = (Keypair::new(), Keypair::new().pubkey());
+        let us = keypair.pubkey();
+        let (books, http) = (LiveBooks::default(), reqwest::Client::new());
+        let sign = |swap: Swap| {
+            let (keypair, books, http) = (&keypair, &books, &http);
+            let tx = swap.to_base64();
+            async move { process_and_sign_transaction("id", &tx, keypair, books, http, "").await }
+        };
+
+        // Lot 1e6 and tick 1: the price is px_ticks * 1000, and 1000 lots are 1 SOL.
+        let buy = Swap {
+            taker,
+            maker: us,
+            payer: taker,
+            quote_mint: SolanaTokens::USDC,
+            side: Side::Bid,
+            px_ticks: 100_020, // 1 bp below our ask
+            lots: 2000,
+            lot_size: 1_000_000,
+            fills: 1,
+        };
+        let sell = Swap {
+            side: Side::Ask,
+            px_ticks: 99_979, // 1 bp above our bid
+            lots: 1000,
+            ..buy
+        };
+        // Another pair in the same quote mint, sent first
+        set_live_book(&books, book(&[(FILL_LOTS_IN_ATOMS, 199_990)]).remove(0));
+        set_live_book(&books, LiveBook::from_quote(&quote));
+        for good in [buy, sell] {
+            let signed = BASE64_STANDARD.decode(sign(good).await.unwrap()).unwrap();
+            let signed: VersionedTransaction = bincode::deserialize(&signed).unwrap();
+            assert_eq!(signed.signatures[0], Signature::default());
+            assert!(signed.signatures[1].verify(us.as_ref(), &signed.message.serialize()));
+
+            let again = sign(good).await.unwrap_err().to_string();
+            assert!(again.contains("used up"), "{again}");
+        }
+
+        type Change<'a> = &'a dyn Fn(&mut Swap);
+        // The decoder does not even report a fill with a zero lot size.
+        let refused: [(&str, Swap, Change); 9] = [
+            ("price", buy, &|s| s.px_ticks = 100_019),
+            ("price", sell, &|s| s.px_ticks = 99_980),
+            ("live volume", buy, &|s| s.lots = 2001),
+            ("exactly one fill", buy, &|s| s.lot_size = 0),
+            ("exactly one fill", buy, &|s| s.fills = 2),
+            ("not quoting", buy, &|s| {
+                s.quote_mint = SolanaTokens::SPL_TOKEN
+            }),
+            ("fill_authority", buy, &|s| (s.taker, s.maker) = (us, taker)),
+            ("fee payer", buy, &|s| s.payer = us),
+            ("required signer", buy, &|s| s.maker = Pubkey::new_unique()),
+        ];
+        set_live_book(&books, LiveBook::from_quote(&quote));
+        for (reason, mut swap, change) in refused {
+            change(&mut swap);
+            let refusal = sign(swap).await.unwrap_err().to_string();
+            assert!(refusal.contains(reason), "{reason}: {refusal}");
+        }
+        // They did not count, so all our volume is still there
+        sign(buy).await.unwrap();
+        sign(sell).await.unwrap();
     }
 }
