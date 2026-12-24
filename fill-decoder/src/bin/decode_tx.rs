@@ -5,6 +5,7 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(
     name = "decode-tx",
+    version,
     about = "Decode RFQ v2 fill_exact_in transactions from Solana",
     long_about = "Decode and analyse RFQ v2 fill_exact_in instructions embedded \
                   in Solana transactions.  Supports direct base-64 decoding, \
@@ -26,7 +27,7 @@ struct Cli {
     tx: Option<String>,
 
     /// Solana RPC URL (overrides the RPC_URL env var).
-    #[arg(long, env = "RPC_URL")]
+    #[arg(long, env = "RPC_URL", hide_env_values = true)]
     rpc_url: Option<String>,
 
     /// Public key(s) to check for fill-exclusivity.
@@ -296,7 +297,7 @@ async fn main() {
             eprintln!("Error: --tx requires an RPC URL. Set RPC_URL env var or pass --rpc-url");
             std::process::exit(1);
         });
-        eprintln!("Fetching tx {} from {} …", sig, rpc_url);
+        eprintln!("Fetching tx {sig} …"); // not the URL, it may carry an API key
         match fetch_transaction_base64(rpc_url, &sig).await {
             Ok(data) => data,
             Err(e) => {

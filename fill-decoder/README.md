@@ -64,3 +64,4 @@ decode-tx --tx <SIGNATURE> --rpc-url <URL> --check <PUBKEY> --json
 | `--rpc-url <URL>` | Solana RPC URL (overrides `RPC_URL` env var) |
 | `--check <PUBKEY>` | Public key to check for fill-exclusivity (repeatable); exit status 1 if any is not exclusive |
 | `--json` | Emit JSON output |
+| `--version` | Print the version |

@@ -235,6 +235,10 @@ pub fn decode_transaction_base64(input: &str) -> crate::Result<DecodedTransactio
 pub fn decode_transaction_bytes(data: &[u8]) -> crate::Result<DecodedTransaction> {
     let mut offset = 0;
 
+    // Version 1 starts with its version, the formats before it with the number of signatures.
+    if data.first().is_some_and(|first| first & 0x80 != 0) {
+        return Err(FillDecoderError::other("unsupported transaction version"));
+    }
     let num_sigs = read_compact_u16(data, &mut offset)? as usize;
     let mut signatures = Vec::with_capacity(num_sigs);
     for _ in 0..num_sigs {
@@ -280,11 +284,13 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
     }
 
     // Version prefix
-    let version = if data[*offset] & 0x80 != 0 {
-        *offset += 1;
-        MessageVersion::V0
-    } else {
-        MessageVersion::Legacy
+    let version = match data[*offset] {
+        0x80 => {
+            *offset += 1;
+            MessageVersion::V0
+        }
+        0x81.. => return Err(FillDecoderError::other("unsupported message version")),
+        _ => MessageVersion::Legacy,
     };
 
     // Header

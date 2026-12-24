@@ -833,6 +833,24 @@ mod tests {
     }
 
     #[test]
+    fn test_unknown_transaction_versions_are_refused() {
+        let keys = [TEST_TAKER, key32(TEST_MAKER_AUTH)];
+        let legacy = legacy_tx([2, 1, 0], &keys, &[]);
+        let with_version = |at: usize, version: u8| {
+            decode_transaction_bytes(&[&legacy[..at], &[version], &legacy[at..]].concat())
+        };
+        let message_at = 1 + 2 * 64;
+        let v0 = with_version(message_at, 0x80).unwrap();
+        assert_eq!(v0.message.version, MessageVersion::V0);
+
+        // The version 1 format has its version in front of the whole transaction.
+        for (at, version) in [(0, 0x81), (message_at, 0x81), (message_at, 0xff)] {
+            let error = with_version(at, version).unwrap_err().to_string();
+            assert!(error.contains("version"), "{error}");
+        }
+    }
+
+    #[test]
     fn test_two_fill_instructions_are_not_exclusive() {
         let report = ExclusivityReport {
             pubkey: TEST_MAKER_AUTH.to_string(),
@@ -874,14 +892,18 @@ mod tests {
         ]
     }
 
-    /// `JupiterRfqV2` step (swap tag 120) wrapping a fill_exact_in.
-    fn rfq_route_step() -> Vec<u8> {
-        let fill = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 100)]);
+    /// `JupiterRfqV2` step (swap tag 120) carrying `fill_data`.
+    fn rfq_route_step_with(fill_data: &[u8]) -> Vec<u8> {
         let mut step = vec![120u8, 0];
-        step.extend_from_slice(&(fill.len() as u32).to_le_bytes());
-        step.extend_from_slice(&fill);
+        step.extend_from_slice(&(fill_data.len() as u32).to_le_bytes());
+        step.extend_from_slice(fill_data);
         step.extend_from_slice(&[0x10, 0x27, 0, 1]); // bps = 10_000, input 0, output 1
         step
+    }
+
+    /// A step as the chain reads it: only the params, without discriminator, side and amount.
+    fn rfq_route_step() -> Vec<u8> {
+        rfq_route_step_with(&build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 100)])[17..])
     }
 
     /// Non-RFQ step: `Saber` (tag 0).
@@ -898,6 +920,20 @@ mod tests {
         d.extend_from_slice(&(steps.len() as u32).to_le_bytes());
         steps.iter().for_each(|s| d.extend_from_slice(s));
         d.extend_from_slice(trailing);
+        d
+    }
+
+    /// The same steps in the older `route` layout: disc | plan | in | quoted | slippage | fee.
+    fn route_v1_data(steps: &[Vec<u8>]) -> Vec<u8> {
+        let mut d = ROUTE_DISC.to_vec();
+        d.extend_from_slice(&(steps.len() as u32).to_le_bytes());
+        for step in steps {
+            let (swap, tail) = step.split_at(step.len() - 4); // tail: bps (2 bytes), input, output
+            d.extend_from_slice(swap);
+            d.extend_from_slice(&[100, tail[2], tail[3]]); // one percent byte instead of the bps
+        }
+        d.extend_from_slice(&100u64.to_le_bytes());
+        d.extend_from_slice(&[0u8; 11]);
         d
     }
 
@@ -919,6 +955,119 @@ mod tests {
         );
         assert!(tx.message.instructions[0].fill.is_some());
         assert!(check_fill_exclusivity(&tx.message, TEST_MAKER_AUTH).is_exclusive());
+    }
+
+    #[test]
+    fn test_only_the_layout_that_the_chain_reads_is_accepted() {
+        // Side and amount in front of the params, with and without the discriminator.
+        let wrong = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 100)]);
+        for fill_data in [&wrong[..], &wrong[8..]] {
+            let data = route_v2_data(&[rfq_route_step_with(fill_data)], &[]);
+            assert!(decode_jupiter_rfq_fill(&data).is_none());
+        }
+    }
+
+    #[test]
+    fn test_size_is_unknown_when_the_amount_of_the_route_does_not_tell_it() {
+        let pool = |input: u8, output: u8| vec![0u8, 0x10, 0x27, input, output];
+        for route_data in [|steps: &[Vec<u8>]| route_v2_data(steps, &[]), route_v1_data] {
+            let lots = |steps: &[Vec<u8>]| {
+                let (_, analysis) = decode_jupiter_rfq_fill(&route_data(steps)).unwrap();
+                analysis.total_lots_filled
+            };
+            assert_eq!(lots(&[rfq_route_step()]), 100);
+            assert_eq!(lots(&[rfq_route_step(), pool(1, 2)]), 100);
+            // The pool adds to token 0, so the RFQ step takes in more than the amount of the route
+            assert_eq!(lots(&[pool(1, 0), rfq_route_step()]), 0);
+            // The RFQ step takes in token 1, and the amount of the route is one of token 0
+            let mut later_step = rfq_route_step();
+            let tokens = later_step.len() - 2;
+            later_step[tokens..].copy_from_slice(&[1, 2]);
+            assert_eq!(lots(&[later_step]), 0);
+        }
+    }
+
+    #[test]
+    fn test_part_that_completes_a_split_gets_what_is_left() {
+        let part = |step: Vec<u8>, bps: u16| {
+            [&step[..step.len() - 4], &bps.to_le_bytes(), &[0, 1]].concat()
+        };
+        for (steps, lots) in [
+            // The pool gets 33 of the 100 atoms, so 67 are left for the RFQ.
+            (
+                [part(saber_route_step(), 3333), part(rfq_route_step(), 6667)],
+                67,
+            ),
+            // Every other part is rounded down, here from 66.67 and 66.66.
+            (
+                [part(rfq_route_step(), 6667), part(saber_route_step(), 3333)],
+                66,
+            ),
+            (
+                [part(saber_route_step(), 3333), part(rfq_route_step(), 6666)],
+                66,
+            ),
+        ] {
+            let (_, analysis) = decode_jupiter_rfq_fill(&route_v2_data(&steps, &[])).unwrap();
+            assert_eq!(analysis.total_lots_filled, lots);
+        }
+    }
+
+    #[test]
+    fn test_amount_that_buys_no_lot_is_not_a_fill() {
+        // One lot costs 101 atoms and the route brings 100.
+        let fill_data = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(101, 1)]);
+        let data = route_v2_data(&[rfq_route_step_with(&fill_data[17..])], &[]);
+        assert!(decode_jupiter_rfq_fill(&data).is_none());
+    }
+
+    #[test]
+    fn test_a_route_may_list_many_levels() {
+        let fill_data = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 1); 50]);
+        let data = route_v2_data(&[rfq_route_step_with(&fill_data[17..])], &[]);
+        let (_, analysis) = decode_jupiter_rfq_fill(&data).unwrap();
+        assert_eq!(analysis.total_lots_filled, 50);
+    }
+
+    #[test]
+    fn test_only_exact_in_routes_tell_the_size() {
+        let v1 = route_v1_data(&[rfq_route_step()]);
+        let v2 = route_v2_data(&[rfq_route_step()], &[]);
+        // `*_with_token_ledger` leaves out the amount, 8 of the last 19 bytes.
+        let ledger = [&v1[..v1.len() - 19], &[0; 11]].concat();
+        // Every `shared_accounts_*` instruction has an id behind its discriminator.
+        for (start, route, lots) in [
+            (&[193, 32, 155, 51, 65, 214, 156, 129, 1][..], &v1, 100), // shared_accounts_route
+            (&[209, 152, 83, 147, 124, 254, 216, 233, 1], &v2, 100),   // shared_accounts_route_v2
+            (&[208, 51, 239, 151, 123, 43, 237, 92], &v1, 0),          // exact_out_route
+            (&[176, 209, 105, 168, 154, 125, 69, 62, 1], &v1, 0), // shared_accounts_exact_out_route
+            (&[157, 138, 184, 82, 21, 244, 243, 36], &v2, 0),     // exact_out_route_v2
+            (&[53, 96, 229, 202, 216, 187, 250, 24, 1], &v2, 0), // shared_accounts_exact_out_route_v2
+            (&[150, 86, 71, 116, 167, 93, 14, 104], &ledger, 0), // route_with_token_ledger
+            (&[230, 121, 143, 80, 119, 159, 106, 170, 1], &ledger, 0), // shared_accounts_route_with_..
+        ] {
+            let data = [start, &route[8..]].concat();
+            let (_, analysis) = decode_jupiter_rfq_fill(&data).unwrap();
+            assert_eq!(analysis.total_lots_filled, lots, "{start:?}");
+        }
+    }
+
+    #[test]
+    fn test_fill_from_any_other_program_is_not_a_fill() {
+        let mut keys = jupiter_keys();
+        keys[11] = [0x33; 32]; // neither Jupiter nor the RFQ program
+        let direct = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 100)]);
+        for (accounts, data) in [
+            (
+                rfq_block_accounts(),
+                route_v2_data(&[rfq_route_step()], &[]),
+            ),
+            (rfq_block_accounts()[1..].to_vec(), direct),
+        ] {
+            let tx = legacy_tx([2, 1, 6], &keys, &[(11, accounts, data)]);
+            let tx = decode_transaction_bytes(&tx).unwrap();
+            assert!(tx.message.instructions[0].fill.is_none());
+        }
     }
 
     #[test]
@@ -956,5 +1105,49 @@ mod tests {
         accounts.push(10);
         let tx = decode_jupiter_tx(accounts, route_v2_data(&[rfq_route_step()], &[]));
         assert!(tx.message.instructions[0].fill.is_none());
+    }
+
+    #[test]
+    fn test_mints_and_accounts_behind_lookup_tables() {
+        // 12 keys, then the writable entries of both tables (12, 13), then the readonly ones (14, 15)
+        let accounts = vec![10, 0, 1, 2, 3, 4, 13, 6, 15, 8, 8, 9];
+        let data = route_v2_data(&[rfq_route_step()], &[0; 128]);
+        let mut tx = legacy_tx([2, 1, 6], &jupiter_keys(), &[(11, accounts, data)]);
+        tx.insert(1 + 2 * 64, 0x80); // version 0
+
+        // 2 tables, each with its key, one writable entry and one readonly entry. The first table
+        // has no entry 9, and that must not move the accounts behind it.
+        tx.extend([&[2][..], &[7; 32], &[1, 9, 1, 9], &[8; 32], &[1, 1, 1, 0]].concat());
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+
+        let tables = [
+            ([7; 32], ["a", "b"]),
+            ([8; 32], ["our mint", "our account"]),
+        ];
+        let tables = tables.map(|(key, entries)| {
+            (
+                bs58::encode(key).into_string(),
+                entries.map(String::from).to_vec(),
+            )
+        });
+        resolve_address_lookups(&mut message, &tables.into());
+        let instruction = &message.instructions[0];
+        assert_eq!(instruction.accounts[6].pubkey, "our account");
+        assert_eq!(
+            instruction.fill_mints.as_ref().unwrap().quote_mint,
+            "our mint"
+        );
+    }
+
+    #[test]
+    fn test_the_fill_is_the_block_behind_the_rfq_program() {
+        // The same accounts behind another program, with swapped mints
+        let mut accounts = vec![8, 0, 1, 2, 3, 4, 5, 7, 6, 8, 8, 9];
+        accounts.extend(rfq_block_accounts());
+        let tx = decode_jupiter_tx(accounts, route_v2_data(&[rfq_route_step()], &[]));
+        let instruction = &tx.message.instructions[0];
+        assert_eq!(instruction.accounts[13].label.as_deref(), Some("user"));
+        let quote_mint = &instruction.fill_mints.as_ref().unwrap().quote_mint;
+        assert_eq!(quote_mint, &tx.message.account_keys[7]);
     }
 }

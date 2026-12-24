@@ -2,7 +2,7 @@
 
 use borsh::BorshDeserialize;
 
-use crate::analysis::{analyze_fill, is_params_plausible};
+use crate::analysis::analyze_fill;
 use crate::types::{FillAnalysis, FillExactInInstruction, FillExactInParams, Side};
 
 pub const JUPITER_PROGRAM_ID: &str = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
@@ -43,10 +43,6 @@ enum JupSide {
     Bid,
     Ask,
 }
-
-/// One `JupiterRfqV2` step pulled out of a route plan:
-/// `(side, fill_data, input_index, output_index, bps)`.
-type RfqStep = (JupSide, Vec<u8>, u8, u8, u16);
 
 #[derive(Debug, Clone, BorshDeserialize)]
 #[allow(dead_code)]
@@ -313,7 +309,6 @@ enum Swap {
 }
 
 #[derive(Debug, Clone, BorshDeserialize)]
-#[allow(dead_code)]
 struct RoutePlanStep {
     swap: Swap,
     percent: u8,
@@ -322,12 +317,22 @@ struct RoutePlanStep {
 }
 
 #[derive(Debug, Clone, BorshDeserialize)]
-#[allow(dead_code)]
 struct RoutePlanStepV2 {
     swap: Swap,
     bps: u16,
     input_index: u8,
     output_index: u8,
+}
+
+impl From<RoutePlanStep> for RoutePlanStepV2 {
+    fn from(step: RoutePlanStep) -> Self {
+        Self {
+            swap: step.swap,
+            bps: step.percent as u16 * 100,
+            input_index: step.input_index,
+            output_index: step.output_index,
+        }
+    }
 }
 
 // The ten route variants share three wire layouts. `deser` ignores trailing
@@ -419,20 +424,38 @@ fn split_route_args(data: &[u8]) -> Option<(RouteShape, &[u8])> {
 /// Decode the fill of a Jupiter route. Returns `None` unless the route plan
 /// parses and holds exactly one `JupiterRfqV2` step that decodes; no byte scanning.
 pub fn decode_jupiter_rfq_fill(data: &[u8]) -> Option<(FillExactInInstruction, FillAnalysis)> {
-    let (steps, in_amount, _) = parse_route_steps(data)?;
-    let [(side, fill_data, input_idx, _, bps)] = steps.as_slice() else {
+    let (plan, route_in) = parse_route(data)?;
+    let mut fills = plan
+        .iter()
+        .enumerate()
+        .filter_map(|(i, step)| match &step.swap {
+            Swap::JupiterRfqV2 { side, fill_data } => Some((side, fill_data, &plan[..=i])),
+            _ => None,
+        });
+    let (Some((side, fill_data, steps)), None) = (fills.next(), fills.next()) else {
         return None;
     };
-    let reliable_in = if *input_idx == 0 {
-        in_amount.map(|r| apply_bps(r, *bps))
-    } else {
-        None
-    };
-    try_decode_rfq_fill(side, fill_data, reliable_in)
+    let in_amount = route_in.and_then(|amount| step_input(amount, steps));
+    try_decode_rfq_fill(side, fill_data, in_amount)
 }
 
-fn apply_bps(route_in: u64, bps: u16) -> u64 {
-    ((route_in as u128) * (bps as u128) / 10_000) as u64
+/// What the last of these steps takes in, if it spends the first token. The chain gives every
+/// step its share rounded down, and the one that completes 100 % gets the rest.
+fn step_input(route_in: u64, steps: &[RoutePlanStepV2]) -> Option<u64> {
+    let (last, before) = steps.split_last()?;
+    if last.input_index != 0 {
+        return None;
+    }
+    let share = |step: &RoutePlanStepV2| (route_in as u128 * step.bps as u128 / 10_000) as u64;
+    let (mut left, mut left_bps) = (route_in, 10_000u16);
+    for step in before.iter().filter(|step| step.input_index == 0) {
+        left_bps = left_bps.checked_sub(step.bps)?;
+        left -= share(step);
+    }
+    match left_bps.checked_sub(last.bps)? {
+        0 => Some(left),
+        _ => Some(share(last)),
+    }
 }
 
 pub fn extract_platform_fee_bps(data: &[u8]) -> Option<u16> {
@@ -446,53 +469,23 @@ pub fn extract_platform_fee_bps(data: &[u8]) -> Option<u16> {
     })
 }
 
-fn parse_route_steps(data: &[u8]) -> Option<(Vec<RfqStep>, Option<u64>, u32)> {
+/// The steps of a route, and its input if the instruction tells it.
+fn parse_route(data: &[u8]) -> Option<(Vec<RoutePlanStepV2>, Option<u64>)> {
     let (shape, args) = split_route_args(data)?;
-    let (steps, amount, total) = if shape.v2 {
+    let from_v1 = |plan: Vec<RoutePlanStep>| plan.into_iter().map(Into::into).collect();
+    let (plan, amount): (Vec<RoutePlanStepV2>, _) = if shape.v2 {
         let a = deser::<V2Args>(args)?;
-        let total = a.route_plan.len() as u32;
-        (extract_rfq_steps_v2(&a.route_plan), Some(a.amount), total)
+        (a.route_plan, Some(a.amount))
     } else if shape.ledger {
-        let a = deser::<V1LedgerArgs>(args)?;
-        let total = a.route_plan.len() as u32;
-        (extract_rfq_steps_v1(&a.route_plan), None, total)
+        (from_v1(deser::<V1LedgerArgs>(args)?.route_plan), None)
     } else {
         let a = deser::<V1Args>(args)?;
-        let total = a.route_plan.len() as u32;
-        (extract_rfq_steps_v1(&a.route_plan), Some(a.amount), total)
+        (from_v1(a.route_plan), Some(a.amount))
     };
-    // Only an exact-in route's leading amount is the route input.
-    Some((steps, amount.filter(|_| shape.exact_in), total))
-}
-
-fn extract_rfq_steps_v1(plan: &[RoutePlanStep]) -> Vec<RfqStep> {
-    plan.iter()
-        .filter_map(|step| match &step.swap {
-            Swap::JupiterRfqV2 { side, fill_data } => Some((
-                side.clone(),
-                fill_data.clone(),
-                step.input_index,
-                step.output_index,
-                (step.percent as u16).saturating_mul(100),
-            )),
-            _ => None,
-        })
-        .collect()
-}
-
-fn extract_rfq_steps_v2(plan: &[RoutePlanStepV2]) -> Vec<RfqStep> {
-    plan.iter()
-        .filter_map(|step| match &step.swap {
-            Swap::JupiterRfqV2 { side, fill_data } => Some((
-                side.clone(),
-                fill_data.clone(),
-                step.input_index,
-                step.output_index,
-                step.bps,
-            )),
-            _ => None,
-        })
-        .collect()
+    // Only an exact-in route's leading amount is the route input. A step that pays back into the
+    // first token lets a later step take in more than that, so the amount is unknown then.
+    let known = shape.exact_in && plan.iter().all(|step| step.output_index != 0);
+    Some((plan, amount.filter(|_| known)))
 }
 
 fn to_rfq_side(side: &JupSide) -> Side {
@@ -507,46 +500,19 @@ fn try_decode_rfq_fill(
     fill_data: &[u8],
     in_amount: Option<u64>,
 ) -> Option<(FillExactInInstruction, FillAnalysis)> {
-    let side = to_rfq_side(jup_side);
+    let params = deser::<FillExactInParams>(fill_data)?;
+    // `amount_in_atoms` is 0 when the instruction does not tell what this leg takes in, for
+    // example when it is not the first leg. The sweep returns zeros then, but the params are
+    // still surfaced.
+    let ix = FillExactInInstruction {
+        taker_side: to_rfq_side(jup_side),
+        amount_in_atoms: in_amount.unwrap_or(0),
+        params,
+    };
+    let analysis = analyze_fill(&ix).ok()?;
 
-    if let Some(ix) = deser::<FillExactInInstruction>(fill_data) {
-        if let Ok(analysis) = analyze_fill(&ix) {
-            if analysis.levels_consumed > 0 {
-                return Some((ix, analysis));
-            }
-        }
+    if in_amount.is_some() && analysis.total_lots_filled == 0 {
+        return None;
     }
-
-    if fill_data.len() > 8 {
-        if let Some(ix) = deser::<FillExactInInstruction>(&fill_data[8..]) {
-            if let Ok(analysis) = analyze_fill(&ix) {
-                if analysis.levels_consumed > 0 {
-                    return Some((ix, analysis));
-                }
-            }
-        }
-    }
-
-    if let Some(params) = deser::<FillExactInParams>(fill_data) {
-        if !is_params_plausible(&params) {
-            return None;
-        }
-        // `amount_in_atoms` is 0 when this leg's runtime input isn't
-        // derivable from the static route header (i.e. not the first
-        // leg). The sweep returns zeros in that case but the params
-        // are still surfaced.
-        let ix = FillExactInInstruction {
-            taker_side: side,
-            amount_in_atoms: in_amount.unwrap_or(0),
-            params,
-        };
-        let analysis = analyze_fill(&ix).ok()?;
-
-        if in_amount.is_some() && analysis.levels_consumed == 0 {
-            return None;
-        }
-        return Some((ix, analysis));
-    }
-
-    None
+    Some((ix, analysis))
 }
