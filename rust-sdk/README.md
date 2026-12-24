@@ -26,6 +26,7 @@ Required environment variables (the example exits with an error if any is missin
 | `MM_AUTH_TOKEN` | Auth token for the RFQ service |
 | `MM_MAKER_ID` | Your maker id |
 | `SOLANA_RPC_URL` | RPC used to fetch address lookup tables so each swap can be verified before signing |
+| `RFQ_ENDPOINT` | RFQ gRPC endpoint, such as `https://<rfq-endpoint-host>` |
 
 `DATAPI_URL` is optional (default `https://datapi.jup.ag`).
 

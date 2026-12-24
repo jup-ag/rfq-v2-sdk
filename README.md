@@ -76,6 +76,7 @@ back to a generated key, placeholder credentials or made-up prices.
 - `MM_AUTH_TOKEN` - JWT authentication token (required)
 - `SOLANA_PRIVATE_KEY` - Base58 encoded private key, used to sign swaps (required)
 - `SOLANA_RPC_URL` - Solana RPC, used to resolve address lookup tables when checking a swap (required)
+- `RFQ_ENDPOINT` - RFQ gRPC endpoint, such as `https://<rfq-endpoint-host>` (required)
 - `DATAPI_URL` - Price feed (optional, default `https://datapi.jup.ag`)
 - `FILL_DECODER_BIN` - Python example only: path to `decode-tx` (optional, default `decode-tx` on `PATH`)
 

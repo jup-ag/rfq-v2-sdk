@@ -839,6 +839,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_token = require_env("MM_AUTH_TOKEN")?;
     let maker_id = require_env("MM_MAKER_ID")?;
     let rpc_url = require_env("SOLANA_RPC_URL")?;
+    let endpoint = require_env("RFQ_ENDPOINT")?;
 
     // Initialize DatAPI client for price fetching
     let datapi_url = load_env_or_default(
@@ -867,7 +868,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure the client with production settings for HTTPS with HTTP/2 and ALPN
     info!("Connecting to RFQv2 service...");
 
-    let config = ClientConfig::new("https://rfq-mm-edge-grpc.raccoons.dev")
+    let config = ClientConfig::new(endpoint)
         .with_timeout(30)
         .with_auth_token(auth_token);
 

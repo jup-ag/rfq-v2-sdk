@@ -622,6 +622,7 @@ async def main() -> int:
     auth_token = require_env("MM_AUTH_TOKEN")
     maker_id = require_env("MM_MAKER_ID")
     rpc_url = require_env("SOLANA_RPC_URL")
+    endpoint = require_env("RFQ_ENDPOINT")
     decoder_bin = os.environ.get("FILL_DECODER_BIN", "decode-tx")
     if shutil.which(decoder_bin) is None:
         raise SystemExit(
@@ -642,10 +643,7 @@ async def main() -> int:
     logger.info("SOL price: $%s", price_to_display(sol_price))
     logger.info("MCT price: $%s", price_to_display(spl_price))
 
-    config = (
-        ClientConfig(endpoint="https://rfq-mm-edge-grpc.raccoons.dev")
-        .with_auth_token(auth_token)
-    )
+    config = ClientConfig(endpoint=endpoint).with_auth_token(auth_token)
 
     logger.info("Connecting to RFQv2 service...")
     try:

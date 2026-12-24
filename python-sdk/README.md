@@ -40,6 +40,7 @@ export SOLANA_PRIVATE_KEY=...   # base58 maker keypair
 export MM_AUTH_TOKEN=...        # RFQ auth token
 export MM_MAKER_ID=...          # maker id
 export SOLANA_RPC_URL=...       # RPC used by decode-tx to resolve lookup tables
+export RFQ_ENDPOINT=...         # RFQ gRPC endpoint, such as https://<rfq-endpoint-host>
 # optional: FILL_DECODER_BIN (default `decode-tx`), DATAPI_URL
 python examples/production_streaming.py
 ```
