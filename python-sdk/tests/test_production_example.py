@@ -1,4 +1,4 @@
-"""Tests for the signing policy in ``examples/production_streaming.py``."""
+"""Unit tests for the example bot ``examples/production_streaming.py``."""
 
 import asyncio
 import base64
@@ -19,9 +19,11 @@ from solders.transaction import VersionedTransaction
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 
 import production_streaming as example  # noqa: E402
+from helpers.datapi import DatapiClient, TokenPriceData  # noqa: E402
 
 MAKER = "MakerPubkey1111111111111111111111111111111111"
 SOL, USDC = example.SolanaTokens.SOL, example.SolanaTokens.USDC
+MCT = example.SolanaTokens.SPL_TOKEN
 ONE_SOL = 10**9
 NOW = 1_700_000_000
 
@@ -193,6 +195,9 @@ def test_counts_the_traded_size_and_not_the_listed_levels():
         assert example.refusal_reason(_listed(lots), MAKER, books, NOW) is None
         # A refused swap does not count
         assert "used up" in example.refusal_reason(_listed(1001), MAKER, books, NOW)
+    # A new quote starts from zero.
+    example.set_live_book(books, (SOL, USDC), _live_books()[(SOL, USDC)])
+    assert example.refusal_reason(_listed(1000), MAKER, books, NOW) is None
 
 
 def test_counts_every_listed_level_when_the_size_is_unknown():
@@ -212,6 +217,75 @@ def test_refuses_a_swap_on_an_expired_quote():
     assert "expired" in example.refusal_reason(_decoded(), MAKER, _live_books(), expiry + 1)
     # Our clock was set back
     assert "expired" in example.refusal_reason(_decoded(), MAKER, _live_books(), NOW - 1)
+
+
+def _raised(book):
+    """The same quote after our price has gone up by 0.03 %, less than our spread."""
+    bids, asks = ([(p * 10_003 // 10_000, v) for p, v in side] for side in (book.bids, book.asks))
+    return book._replace(bids=bids, asks=asks)
+
+
+def test_signs_a_swap_on_the_quote_before_but_on_no_older_one():
+    books = _live_books()
+    raised = _raised(books[(SOL, USDC)])
+
+    def sign():
+        return example.refusal_reason(_listed(1000), MAKER, books, NOW)
+
+    # Each swap trades 1 of the 11 SOL that the first quote offers.
+    assert [sign() for _ in range(5)] == [None] * 5
+    example.set_live_book(books, (SOL, USDC), raised)
+    assert [sign() for _ in range(6)] == [None] * 6
+    assert "below our ask" in sign()  # the first quote is used up
+
+    example.set_live_book(books, (SOL, USDC), raised)
+    assert "below our ask" in sign()
+
+
+def test_a_swap_that_fits_both_quotes_counts_on_the_one_before_first():
+    books = _live_books()
+    example.set_live_book(books, (SOL, USDC), _live_books()[(SOL, USDC)])
+
+    def sign():
+        return example.refusal_reason(_listed(1000), MAKER, books, NOW)
+
+    assert [sign() for _ in range(11)] == [None] * 11  # all that one quote offers
+    assert books[(SOL, USDC)].signed == {}
+    assert [sign() for _ in range(11)] == [None] * 11
+    assert "used up" in sign()
+
+
+def test_the_quote_before_never_crosses_the_last_one():
+    books = {}
+
+    def kept_after(bid, ask):
+        # The second price of each side is better for us
+        levels = [(bid, 1), (bid - 10, 1)], [(ask, 1), (ask + 10, 1)]
+        book = example.LiveBook(9, *levels, sent_at=NOW, signed={})
+        example.set_live_book(books, (SOL, USDC), book)
+        before = books[(SOL, USDC)].previous
+        return before and (len(before.bids), len(before.asks))
+
+    assert kept_after(10_000, 10_020) is None
+    assert kept_after(10_010, 10_030) == (2, 2)
+    # 2 basis points apart is too close: we sign both prices with 1 basis point of tolerance
+    assert kept_after(10_028, 10_048) == (2, 1)  # our best old ask is 10_030
+    assert kept_after(10_010, 10_030) == (1, 2)  # our best old bid is 10_028
+
+
+def test_refuses_a_swap_on_the_quote_before_once_it_has_expired():
+    before = _live_books()[(SOL, USDC)]
+
+    def reason(sent_at, last_sent_at=NOW):
+        previous = before._replace(sent_at=sent_at)
+        last = _raised(before)._replace(sent_at=last_sent_at, previous=previous)
+        return example.refusal_reason(_decoded(), MAKER, {(SOL, USDC): last}, NOW)
+
+    assert reason(NOW - example.QUOTE_EXPIRY_SECS) is None
+    assert "below our ask" in reason(NOW - example.QUOTE_EXPIRY_SECS - 1)
+    # Our clock was set back between the two quotes
+    assert "below our ask" in reason(NOW + 1)
+    assert "expired" in reason(NOW, last_sent_at=NOW - example.QUOTE_EXPIRY_SECS - 1)
 
 
 def test_price_is_not_rounded_in_the_takers_favour():
@@ -316,3 +390,111 @@ async def test_main_checks_its_tools_hides_the_secrets_and_exits_with_an_error(m
     assert await asyncio.wait_for(example.main(), 5) == 1
     example.require_decoder.assert_called_once()
     assert not {"SOLANA_PRIVATE_KEY", "MM_AUTH_TOKEN"} & set(os.environ)
+
+
+def _datapi(*answers):
+    """A price service with one ``(block, {mint: dollars})`` per request."""
+    return Mock(
+        fetch_prices=Mock(
+            side_effect=[
+                *(
+                    {mint: TokenPriceData(usd, block) for mint, usd in prices.items()}
+                    for block, prices in answers
+                ),
+                pytest.fail.Exception("asked for more prices than expected"),
+            ]
+        )
+    )
+
+
+def test_prices_are_in_usdc_and_leave_out_tokens_without_a_price():
+    # USDC fell to $0.88 in March 2023.
+    good = (7, {SOL: 88.0, USDC: 0.88, MCT: 0.0})
+    assert example.fetch_token_prices(_datapi(good), 6) == (7, {SOL: 100_000_000, USDC: 1_000_000})
+
+    for reason, answer in [
+        ("not moved", good),
+        ("SOL price", (8, {USDC: 1.0})),
+        ("USDC price", (8, {SOL: 88.0})),
+        ("USDC price", (8, {SOL: 88.0, USDC: 0.0})),
+    ]:
+        with pytest.raises(RuntimeError, match=reason):
+            example.fetch_token_prices(_datapi(answer), 7)
+
+
+def test_quotes_half_the_spread_minus_the_improvement_away_from_the_price():
+    _, bids, asks = example._build_volume_tiers(Mock(), 100 * example.PRICE_SCALE)
+    assert (bids[0][0], asks[0][0]) == (99_970_000, 100_030_000)  # 10 - 7 basis points
+
+
+def test_datapi_client_reads_tokens_without_a_price():
+    client = DatapiClient("http://localhost")
+    assert "requests" not in client._session.headers["User-Agent"]  # DatAPI answers it with 403
+    client._session = Mock()
+    client._session.get.return_value = Mock(
+        status_code=200,
+        json=lambda: {
+            SOL: {"usdPrice": 60.5, "blockId": 7, "decimals": None},
+            "empty": {"usdPrice": None, "blockId": None},
+            MCT: None,
+        },
+    )
+    assert client.fetch_prices([SOL, "empty", MCT]) == {
+        SOL: TokenPriceData(60.5, 7),
+        "empty": TokenPriceData(0.0, 0),
+    }
+
+
+def test_a_missing_price_or_a_jump_is_not_quoted():
+    for price in (900, 1000, 1100):
+        assert example.price_problem(price, 1000) is None
+    for price in (1, 899, 1101, 10**30):
+        assert "jumped" in example.price_problem(price, 1000)
+    assert example.price_problem(5, None) is None
+    assert example.price_problem(None, 1000) == "no price"
+
+
+async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monkeypatch):
+    # The answer of the price service, and which pairs are quoted with or without a quote before
+    rounds = [
+        ((2, {SOL: 100.0, MCT: 0.2}), {"SOL": False, "MCT": False}),
+        ((3, {SOL: 100.0}), {"SOL": True}),
+        ((4, {SOL: 101.0, MCT: 0.2}), {"SOL": True, "MCT": False}),
+        ((5, {SOL: 150.0, MCT: 0.2}), {"MCT": True}),  # SOL jumped
+        ((5, {SOL: 100.0, MCT: 0.2}), {}),  # the feed stands still
+        ((6, {SOL: 102.0, MCT: 0.2}), {"SOL": False, "MCT": False}),
+    ]
+    symbols = {SOL: "SOL", MCT: "MCT"}
+    stream, live_books, seen, numbers = AsyncMock(), {}, [], []
+    stream.receive_update_timeout.side_effect = example.StreamTimeoutError("nothing to drain")
+
+    async def between_rounds(seconds):
+        if seconds < 1:
+            return
+        quotes = [call.args[0] for call in stream.send.await_args_list]
+        stream.send.reset_mock()
+        sent = [quote.token_pair.base_token.symbol for quote in quotes]
+        numbers.extend(quote.sequence_number for quote in quotes)
+        for quote in quotes:
+            assert quote.quote_expiry_time == example.QUOTE_EXPIRY_SECS
+            base = quote.token_pair.base_token
+            book = live_books[(base.address, USDC)]
+            assert book.base_decimals == base.decimals
+            assert book.bids == [(level.price, level.volume) for level in quote.bid_levels]
+            assert book.asks == [(level.price, level.volume) for level in quote.ask_levels]
+            assert abs(book.sent_at - example.time.time()) < 5
+        kept = {symbols[base]: b.previous is not None for (base, _), b in live_books.items()}
+        assert sent == [symbol for symbol in symbols.values() if symbol in kept]
+        assert not any(b.previous and b.previous.previous for b in live_books.values())
+        seen.append(kept)
+        if len(seen) > len(rounds):
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(example.asyncio, "sleep", between_rounds)
+    answers = [(block, {USDC: 1.0, **prices}) for (block, prices), _ in rounds]
+    with pytest.raises(asyncio.CancelledError):
+        await example.run_quote_stream(
+            stream, 1, "maker", MAKER, _datapi(*answers), (1, {}), live_books
+        )
+    assert seen == [{}] + [kept for _, kept in rounds]
+    assert numbers == list(range(1, 9))

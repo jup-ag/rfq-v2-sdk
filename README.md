@@ -35,10 +35,10 @@ and pass that file to `protoc --descriptor_set_in=market_maker.protoset`.
 
 Both examples check every swap before they sign it. The transaction must hold exactly one RFQ fill,
 your key must appear only in that fill as its fill authority, somebody else must pay the transaction
-fee, and the pair, prices and size must match the quote you last sent. That quote must not be older
-than 30 seconds, and its volume is signed only once until your next quote replaces it. The examples
-then sign only your own signature slot. The checks use [`fill-decoder`](fill-decoder) (the Python
-example calls its `decode-tx` CLI).
+fee, and the pair, prices and size must match one of your last two quotes: a customer may still be
+signing a swap on the previous one. Quotes older than 30 seconds do not count, and no quote is signed
+for more than its volume. The examples then sign only your own signature slot. The checks use
+[`fill-decoder`](fill-decoder) (the Python example calls its `decode-tx` CLI).
 
 What to know before you run them with real money:
 
@@ -49,9 +49,25 @@ What to know before you run them with real money:
   signed only on a quote that has sold nothing on that side yet, and it uses up that side of that quote.
 - A swap counts when it is signed, even if it never reaches the chain. Your next quote starts from zero.
 - The price of a swap can be up to 0.01 % worse for you than your quote, because the server rounds prices.
+- A signed swap stays valid until it expires, up to 35 seconds. A customer can wait and send it only when
+  the price has moved in their favour. With good timing they can do that with six of your quotes at once,
+  so quote only what you can afford six times.
+- When your price moves by nearly your spread or more, some prices of your previous quote no longer count:
+  those at which a customer could buy from you and sell back to you at a profit.
 - The examples believe what your Solana RPC says about address lookup tables. Use a provider you trust.
 - Keep the clock of your machine in sync. When it is more than 5 seconds behind, good swaps are refused.
   When it is ahead, the examples sign swaps that stay valid for longer.
+
+## Prices
+
+Both examples ask DatAPI for new prices before every quote and convert them from dollars to USDC.
+They neither quote nor sign for a pair that has no good price at that moment: the request fails, the
+feed stands still, the token has no price, or its price is more than 10 % away from the last good one.
+After a real move of that size, restart the example to accept the new price.
+
+The examples check that the block number of the SOL price grows from request to request, not how old a
+price is. The price of another token comes from its last trade, which can be up to 7 days ago: check its
+`blockId` too before you quote a token that trades rarely.
 
 ## SDKs
 

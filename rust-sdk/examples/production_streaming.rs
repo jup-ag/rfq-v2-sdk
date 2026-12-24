@@ -2,17 +2,18 @@
 //! Also demonstrates swap streaming with transaction signing
 //! Uses integer arithmetic for precise financial calculations
 mod helpers;
-use crate::helpers::datapi::DatapiClient;
+use crate::helpers::datapi::{DatapiClient, DatapiResponse};
 use base64::prelude::*;
 use fill_decoder::{DecodedMessage, LookupTableMap, Side};
 use market_maker_client_sdk::{
     ClientConfig, MarketMakerClient, MarketMakerQuote, MarketMakerSwap, SwapMessageType, UpdateType,
 };
-use market_maker_client_sdk::{MarketMakerError, PriceLevel};
+use market_maker_client_sdk::{MarketMakerError, PriceLevel, Token, TokenPair};
 use solana_sdk::{
     signature::{Keypair, Signer},
     transaction::VersionedTransaction,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn, Level};
@@ -47,29 +48,65 @@ const VOLUME_TIERS: &[(u64, u64)] = &[
     (5000 * SOL_SCALE, 60), // 5000 SOL - 60 BPS spread
 ];
 
-/// Fetch USD prices for SOL and SPL token via DatAPI, returned as integers
-/// scaled by PRICE_SCALE (i.e. $1.23 => 1_230_000).
-/// Returns (sol_price, spl_token_price); an error if either is missing.
+/// USDC prices by mint, scaled by PRICE_SCALE (i.e. 1.23 USDC => 1_230_000)
+type Prices = HashMap<String, u64>;
+
+/// A price that moved further than this since the last good one is not quoted
+const MAX_PRICE_JUMP_PERCENT: u128 = 10;
+
+/// Fetch the prices of all our tokens via DatAPI, see `usdc_prices`
 async fn fetch_token_prices(
     datapi_client: &DatapiClient,
-) -> Result<(u64, u64), Box<dyn std::error::Error + Send + Sync>> {
+    last_block: u64,
+) -> Result<(u64, Prices), Box<dyn std::error::Error + Send + Sync>> {
     let token_ids = vec![
         SolanaTokens::SOL.to_string(),
         SolanaTokens::SPL_TOKEN.to_string(),
+        SolanaTokens::USDC.to_string(),
     ];
     let response = datapi_client.fetch_prices(&token_ids).await?;
+    Ok(usdc_prices(&response, last_block)?)
+}
 
-    let sol_price = response
-        .get(SolanaTokens::SOL)
-        .map(|d| (d.usd_price * PRICE_SCALE as f64).round() as u64)
+/// The block of a DatAPI response and its prices, without the tokens that have none.
+/// An error if it is not newer than `last_block`.
+fn usdc_prices(response: &DatapiResponse, last_block: u64) -> Result<(u64, Prices), String> {
+    let data = |mint: &str| response.get(mint)?.as_ref();
+    let usd = |mint: &str| data(mint)?.usd_price.filter(|usd| *usd > 0.0);
+
+    // SOL trades all the time, so its block tells whether the feed still moves.
+    // shortcut: no other block is checked, do so before you quote a token that trades rarely
+    let block = data(SolanaTokens::SOL)
+        .and_then(|sol| sol.block_id)
         .ok_or("SOL price not found in DatAPI response")?;
+    if block <= last_block {
+        return Err(format!("the feed has not moved since block {last_block}"));
+    }
 
-    let spl_price = response
-        .get(SolanaTokens::SPL_TOKEN)
-        .map(|d| (d.usd_price * PRICE_SCALE as f64).round() as u64)
-        .ok_or("MCT price not found in DatAPI response")?;
+    // DatAPI gives dollars and we quote in USDC, which is not always worth a dollar
+    let usdc = usd(SolanaTokens::USDC).ok_or("USDC price not found in DatAPI response")?;
+    let prices = response
+        .keys()
+        .filter_map(|mint| {
+            let price = (usd(mint)? / usdc * PRICE_SCALE as f64).round() as u64;
+            (price > 0).then(|| (mint.clone(), price))
+        })
+        .collect();
+    Ok((block, prices))
+}
 
-    Ok((sol_price, spl_price))
+/// The price to quote, or why the pair must not be quoted now
+fn quotable_price(price: Option<&u64>, last: Option<&u64>) -> Result<u64, String> {
+    let price = *price.ok_or("no price")?;
+    let last = *last.unwrap_or(&price);
+    if u128::from(price.abs_diff(last)) * 100 > u128::from(last) * MAX_PRICE_JUMP_PERCENT {
+        return Err(format!(
+            "price jumped from ${} to ${}, restart to accept it",
+            price_to_display(last),
+            price_to_display(price)
+        ));
+    }
+    Ok(price)
 }
 
 /// Convert integer price to display format
@@ -116,6 +153,8 @@ struct LiveBook {
     sent_at: u64,
     /// Base atoms signed since the quote was sent: [taker buys, taker sells]
     signed: [u128; 2],
+    /// The quote before: a customer may still be signing a swap that was built on it
+    previous: Option<Box<LiveBook>>,
 }
 
 impl LiveBook {
@@ -129,6 +168,7 @@ impl LiveBook {
             asks: quote.ask_levels.clone(),
             sent_at: now_secs(),
             signed: [0; 2],
+            previous: None,
         }
     }
 }
@@ -149,11 +189,32 @@ fn lock_books(books: &LiveBooks) -> std::sync::MutexGuard<'_, Vec<LiveBook>> {
     books.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Replace the live levels for a pair with the ones just sent
+/// True if the ask stays above the bid even when we sign both at the edge of the tolerance
+fn is_apart(bid: &PriceLevel, ask: &PriceLevel) -> bool {
+    let bp_scale = u128::from(BASIS_POINTS_SCALE);
+    u128::from(bid.price) * (bp_scale + PRICE_TOLERANCE_BP)
+        < u128::from(ask.price) * (bp_scale - PRICE_TOLERANCE_BP)
+}
+
+/// Replace the live levels for a pair with the ones just sent, and remember the ones before
 fn set_live_book(books: &LiveBooks, book: LiveBook) {
     let mut books = lock_books(books);
-    books.retain(|b| (&b.base_mint, &b.quote_mint) != (&book.base_mint, &book.quote_mint));
-    books.push(book);
+    let previous = books
+        .iter()
+        .position(|b| (&b.base_mint, &b.quote_mint) == (&book.base_mint, &book.quote_mint))
+        .map(|i| {
+            let mut last = LiveBook {
+                previous: None,
+                ..books.swap_remove(i)
+            };
+            // Who buys on one quote and sells on the other would win at our cost
+            last.asks
+                .retain(|old| book.bids.iter().all(|new| is_apart(new, old)));
+            last.bids
+                .retain(|old| book.asks.iter().all(|new| is_apart(old, new)));
+            Box::new(last)
+        });
+    books.push(LiveBook { previous, ..book });
 }
 
 fn now_secs() -> u64 {
@@ -216,11 +277,11 @@ fn check_fill_policy(
         .ok_or_else(|| format!("not quoting {}/{}", mints.base_mint, mints.quote_mint))?;
 
     // A quote from the future is expired too: our clock was set back, so its age is unknown
-    if !(book.sent_at..=book.sent_at + QUOTE_EXPIRY_SECS).contains(&now) {
+    let expired =
+        |quote: &LiveBook| !(quote.sent_at..=quote.sent_at + QUOTE_EXPIRY_SECS).contains(&now);
+    if expired(book) {
         return Err("our last quote has expired".to_string());
     }
-
-    check_fill_levels(fill, book)?;
 
     // The first signer pays the transaction fee, and that must not be us
     let required = usize::from(msg.header.num_required_signatures);
@@ -232,7 +293,16 @@ fn check_fill_policy(
         return Err("maker key is not a required signer".to_string());
     }
 
-    count_fill_volume(fill, analysis, book)
+    let take_from = |quote: &mut LiveBook| {
+        check_fill_levels(fill, quote)?;
+        count_fill_volume(fill, analysis, quote)
+    };
+    // The quote before comes first: its volume is of use only while customers still sign on it
+    let before = book.previous.as_deref_mut().filter(|quote| !expired(quote));
+    if before.is_some_and(|quote| take_from(quote).is_ok()) {
+        return Ok(());
+    }
+    take_from(book)
 }
 
 /// Count the fill against the volume of our quote, so that no quote is sold more than once
@@ -634,8 +704,7 @@ fn build_volume_tiers(
 }
 
 /// Create the TokenPair for the custom SPL token quoted against USDC
-fn spl_token_usdc_pair() -> market_maker_client_sdk::types::TokenPair {
-    use market_maker_client_sdk::types::{Token, TokenPair};
+fn spl_token_usdc_pair() -> TokenPair {
     TokenPair::new(
         Token::new(
             SolanaTokens::SPL_TOKEN,
@@ -699,7 +768,7 @@ fn log_quote_update(update: &market_maker_client_sdk::QuoteUpdate) {
     }
 }
 
-/// Run the quote streaming loop — sends orderbooks for both USDC/SOL and USDC/SPL pairs
+/// Run the quote streaming loop — sends orderbooks for every pair that has a good price
 async fn run_quote_stream(
     mut stream: market_maker_client_sdk::streaming::QuoteStreamHandle,
     mut next_sequence: u64,
@@ -707,134 +776,84 @@ async fn run_quote_stream(
     maker_address: &str,
     datapi_client: &DatapiClient,
     live_books: &LiveBooks,
-    (mut sol_price, mut spl_token_price): (u64, u64),
+    (mut last_block, mut last_prices): (u64, Prices),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut quote_counter = 0;
-    let mut price_refresh_counter = 0;
-    let price_refresh_interval = 5;
+    let pairs = [TokenPair::sol_usdc(), spl_token_usdc_pair()];
 
-    let spl_pair = spl_token_usdc_pair();
-
-    let end_reason = loop {
-        // Refresh prices periodically from DatAPI
-        if price_refresh_counter >= price_refresh_interval {
-            match fetch_token_prices(datapi_client).await {
-                Ok((new_sol_price, new_spl_price)) => {
-                    if new_sol_price != sol_price {
-                        info!(
-                            "Updated SOL price: ${} -> ${}",
-                            price_to_display(sol_price),
-                            price_to_display(new_sol_price)
-                        );
-                    }
-                    if new_spl_price != spl_token_price {
-                        info!(
-                            "Updated MCT price: ${} -> ${}",
-                            price_to_display(spl_token_price),
-                            price_to_display(new_spl_price)
-                        );
-                    }
-                    sol_price = new_sol_price;
-                    spl_token_price = new_spl_price;
-                    price_refresh_counter = 0;
-                }
-                Err(e) => {
-                    // Stale prices are worse than no quotes; retry on the next pass.
-                    warn!(
-                        "Failed to refresh prices from DatAPI, sending no quotes: {}",
-                        e
-                    );
-                    lock_books(live_books).clear();
-                    drain_quote_updates(&mut stream).await?;
-                    sleep(Duration::from_secs(10)).await;
-                    continue;
-                }
-            }
-        }
-
-        // --- Quote 1: SOL/USDC ---
-        let sol_quote_builder = MarketMakerQuote::builder()
-            .maker_id(maker_id)
-            .sol_usdc_pair()
-            .sequence_number(next_sequence)
-            .expiry_time_secs(QUOTE_EXPIRY_SECS)
-            .maker_address(maker_address.to_string())
-            .lot_size_base(10u64.pow(3));
-
-        let (sol_quote_builder, sol_min_bid, sol_max_ask) =
-            build_volume_tiers(sol_quote_builder, sol_price);
-
-        let sol_quote = sol_quote_builder.build()?;
-        let sol_book = LiveBook::from_quote(&sol_quote);
-        match stream.send(sol_quote).await {
-            Ok(_) => {
-                set_live_book(live_books, sol_book);
-                info!(
-                    "SOL/USDC  Quote #{} sent (seq: {}) - {} levels, ${}-${}",
-                    quote_counter + 1,
-                    next_sequence,
-                    VOLUME_TIERS.len(),
-                    price_to_display(sol_min_bid),
-                    price_to_display(sol_max_ask)
-                );
-                next_sequence += 1;
-                quote_counter += 1;
-            }
-            Err(e) => {
-                error!("Failed to send SOL/USDC quote: {}", e);
-                break format!("failed to send SOL/USDC quote: {e}");
-            }
-        }
-
-        // Drain server responses before sending the next orderbook to prevent
-        // back-pressure from causing the gRPC stream to be dropped.
-        drain_quote_updates(&mut stream).await?;
-
-        // Small delay between orderbook sends to avoid overwhelming the server
-        sleep(Duration::from_millis(100)).await;
-
-        // --- Quote 2: SPL Token / USDC ---
-        let spl_quote_builder = MarketMakerQuote::builder()
-            .maker_id(maker_id)
-            .token_pair(spl_pair.clone())
-            .sequence_number(next_sequence)
-            .expiry_time_secs(QUOTE_EXPIRY_SECS)
-            .maker_address(maker_address.to_string())
-            .lot_size_base(10u64.pow(SPL_TOKEN_DECIMALS - PRICE_DECIMALS)); // 10^(base_decimals - quote_decimals)
-
-        let (spl_quote_builder, spl_min_bid, spl_max_ask) =
-            build_volume_tiers(spl_quote_builder, spl_token_price);
-
-        let spl_quote = spl_quote_builder.build()?;
-        let spl_book = LiveBook::from_quote(&spl_quote);
-        match stream.send(spl_quote).await {
-            Ok(_) => {
-                set_live_book(live_books, spl_book);
-                info!(
-                    "MCT/USDC  Quote #{} sent (seq: {}) - {} levels, ${}-${}",
-                    quote_counter + 1,
-                    next_sequence,
-                    VOLUME_TIERS.len(),
-                    price_to_display(spl_min_bid),
-                    price_to_display(spl_max_ask)
-                );
-                next_sequence += 1;
-                quote_counter += 1;
-            }
-            Err(e) => {
-                error!("Failed to send MCT/USDC quote: {}", e);
-                break format!("failed to send MCT/USDC quote: {e}");
-            }
-        }
-
-        // Drain server responses after the second orderbook as well
-        drain_quote_updates(&mut stream).await?;
-
-        price_refresh_counter += 1;
+    let end_reason = 'stream: loop {
+        // Also before the first quote: DatAPI needs some seconds to move on from the first prices
         sleep(Duration::from_secs(10)).await;
 
         // Handle any remaining incoming updates
         drain_quote_updates(&mut stream).await?;
+
+        // Every quote carries a new price from DatAPI
+        let prices = match fetch_token_prices(datapi_client, last_block).await {
+            Ok((block, prices)) => {
+                last_block = block;
+                prices
+            }
+            Err(e) => {
+                warn!("No new prices from DatAPI: {}", e);
+                Prices::new()
+            }
+        };
+
+        for pair in &pairs {
+            let (base, quote) = (&pair.base_token, &pair.quote_token);
+            let name = format!("{}/{}", base.symbol, quote.symbol);
+            let last_price = last_prices.get(&base.address);
+            let price = match quotable_price(prices.get(&base.address), last_price) {
+                Ok(price) => price,
+                Err(reason) => {
+                    // Our last quote may be wrong by now, so stop signing on it too
+                    warn!("{}  not quoted: {}", name, reason);
+                    lock_books(live_books).retain(|b| b.base_mint != base.address);
+                    continue;
+                }
+            };
+            last_prices.insert(base.address.clone(), price);
+
+            let quote_builder = MarketMakerQuote::builder()
+                .maker_id(maker_id)
+                .token_pair(pair.clone())
+                .sequence_number(next_sequence)
+                .expiry_time_secs(QUOTE_EXPIRY_SECS)
+                .maker_address(maker_address.to_string())
+                .lot_size_base(10u64.pow(base.decimals.saturating_sub(quote.decimals)));
+            let (quote_builder, min_bid, max_ask) = build_volume_tiers(quote_builder, price);
+
+            let quote = quote_builder.build()?;
+            let book = LiveBook::from_quote(&quote);
+            match stream.send(quote).await {
+                Ok(_) => {
+                    set_live_book(live_books, book);
+                    info!(
+                        "{}  Quote #{} sent (seq: {}) - {} levels, ${}-${}",
+                        name,
+                        quote_counter + 1,
+                        next_sequence,
+                        VOLUME_TIERS.len(),
+                        price_to_display(min_bid),
+                        price_to_display(max_ask)
+                    );
+                    next_sequence += 1;
+                    quote_counter += 1;
+                }
+                Err(e) => {
+                    error!("Failed to send {} quote: {}", name, e);
+                    break 'stream format!("failed to send {name} quote: {e}");
+                }
+            }
+
+            // Drain server responses before sending the next orderbook to prevent
+            // back-pressure from causing the gRPC stream to be dropped.
+            drain_quote_updates(&mut stream).await?;
+
+            // Small delay between orderbook sends to avoid overwhelming the server
+            sleep(Duration::from_millis(100)).await;
+        }
     };
 
     // Drain remaining updates
@@ -902,17 +921,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     // Fetch initial prices from DatAPI; no fallback prices
-    let (sol_price, spl_token_price) = fetch_token_prices(&datapi_client)
+    let first_prices = fetch_token_prices(&datapi_client, 0)
         .await
         .map_err(|e| format!("failed to fetch initial prices from DatAPI: {e}"))?;
-    info!("SOL price: ${}", price_to_display(sol_price));
-    info!("MCT price: ${}", price_to_display(spl_token_price));
-
-    info!(
-        "Streaming orderbooks for: SOL/USDC (${}) and MCT/USDC (${})",
-        price_to_display(sol_price),
-        price_to_display(spl_token_price)
-    );
 
     // Configure the client with production settings for HTTPS with HTTP/2 and ALPN
     info!("Connecting to RFQv2 service...");
@@ -968,7 +979,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &maker_address,
             &datapi_client,
             &live_books,
-            (sol_price, spl_token_price),
+            first_prices,
         ) => r,
         r = run_swap_stream(swap_stream, &keypair, &live_books, &rpc_http, &rpc_url) => {
             r.map_err(|e| e as Box<dyn std::error::Error>)
@@ -1023,7 +1034,16 @@ mod tests {
             asks: levels,
             sent_at: NOW,
             signed: [0; 2],
+            previous: None,
         }]
+    }
+
+    /// Two prices on each side, the second one is better for us
+    fn send_quote(books: &LiveBooks, bid: u64, ask: u64) {
+        let mut quote = book(&[(FILL_LOTS_IN_ATOMS, bid), (0, bid - 10)]).remove(0);
+        let asks = [(FILL_LOTS_IN_ATOMS, ask), (0, ask + 10)];
+        quote.asks = asks.map(|(v, p)| PriceLevel::new(v, p)).to_vec();
+        set_live_book(books, quote);
     }
 
     fn check(msg: &DecodedMessage, books: &[LiveBook]) -> Result<(), String> {
@@ -1132,6 +1152,80 @@ mod tests {
     }
 
     #[test]
+    fn signs_a_swap_on_the_quote_before_but_on_no_older_one() {
+        let msg = decoded_fill_tx();
+        let books = LiveBooks::default();
+        let sign = || check_fill_policy(&msg, MAKER, &mut lock_books(&books), NOW);
+        // Each swap trades 4 of the 1000 MCT that the first quote offers.
+        send_quote(&books, 199_990, 200_190);
+        for _ in 0..100 {
+            assert_eq!(sign(), Ok(()));
+        }
+        send_quote(&books, 199_900, 200_100);
+        for _ in 0..150 {
+            assert_eq!(sign(), Ok(()));
+        }
+        assert!(sign().unwrap_err().contains("price")); // the first quote is used up
+
+        send_quote(&books, 199_900, 200_100);
+        assert!(sign().unwrap_err().contains("price"));
+        let books = lock_books(&books);
+        assert!(books[0].previous.as_ref().unwrap().previous.is_none());
+    }
+
+    #[test]
+    fn a_swap_that_fits_both_quotes_counts_on_the_one_before_first() {
+        let msg = decoded_fill_tx();
+        let books = LiveBooks::default();
+        let sign = || check_fill_policy(&msg, MAKER, &mut lock_books(&books), NOW);
+        send_quote(&books, 199_990, 200_190);
+        send_quote(&books, 199_990, 200_190);
+        // Each quote has the volume for 250 swaps
+        for _ in 0..250 {
+            assert_eq!(sign(), Ok(()));
+        }
+        assert_eq!(lock_books(&books)[0].signed, [0; 2]);
+        for _ in 0..250 {
+            assert_eq!(sign(), Ok(()));
+        }
+        assert!(sign().unwrap_err().contains("used up"));
+    }
+
+    #[test]
+    fn the_quote_before_never_crosses_the_last_one() {
+        let books = LiveBooks::default();
+        let kept_after = |bid, ask| {
+            send_quote(&books, bid, ask);
+            let before = lock_books(&books)[0].previous.clone();
+            before.map(|quote| (quote.bids.len(), quote.asks.len()))
+        };
+        assert_eq!(kept_after(10_000, 10_020), None);
+        assert_eq!(kept_after(10_010, 10_030), Some((2, 2)));
+        // 2 basis points apart is too close: we sign both prices with 1 basis point of tolerance
+        assert_eq!(kept_after(10_028, 10_048), Some((2, 1))); // our best old ask is 10_030
+        assert_eq!(kept_after(10_010, 10_030), Some((1, 2))); // our best old bid is 10_028
+    }
+
+    #[test]
+    fn refuses_a_swap_on_the_quote_before_once_it_has_expired() {
+        let msg = decoded_fill_tx();
+        let result = |sent_at, last_sent_at| {
+            let mut books = book(&[(FILL_LOTS_IN_ATOMS, 150_000)]);
+            let mut before = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]).remove(0);
+            before.sent_at = sent_at;
+            books[0].sent_at = last_sent_at;
+            books[0].previous = Some(Box::new(before));
+            check(&msg, &books)
+        };
+        let expired = NOW - QUOTE_EXPIRY_SECS - 1;
+        assert_eq!(result(expired + 1, NOW), Ok(()));
+        assert!(result(expired, NOW).unwrap_err().contains("price"));
+        // Our clock was set back between the two quotes
+        assert!(result(NOW + 1, NOW).unwrap_err().contains("price"));
+        assert!(result(NOW, expired).unwrap_err().contains("expired"));
+    }
+
+    #[test]
     fn refuses_when_our_signature_is_not_required() {
         let mut msg = decoded_fill_tx();
         msg.header.num_required_signatures = 1;
@@ -1215,6 +1309,44 @@ mod tests {
     }
 
     #[test]
+    fn prices_are_in_usdc_and_leave_out_tokens_without_a_price() {
+        // USDC fell to $0.88 in March 2023
+        let response = |usdc: serde_json::Value| -> DatapiResponse {
+            serde_json::from_value(serde_json::json!({
+                SolanaTokens::SOL: { "usdPrice": 88.0, "blockId": 7, "decimals": 9 },
+                SolanaTokens::USDC: { "usdPrice": usdc, "blockId": 6, "decimals": null },
+                SolanaTokens::SPL_TOKEN: null,
+                "empty": { "usdPrice": null, "blockId": null },
+                "worthless": { "usdPrice": 1e-9, "blockId": 7 },
+            }))
+            .unwrap()
+        };
+        let sol_only = Prices::from([(SolanaTokens::SOL.to_string(), 100_000_000)]);
+        let (block, mut prices) = usdc_prices(&response(0.88.into()), 6).unwrap();
+        assert_eq!(prices.remove(SolanaTokens::USDC), Some(PRICE_SCALE));
+        assert_eq!((block, prices), (7, sol_only));
+
+        let same_block = usdc_prices(&response(0.88.into()), 7);
+        assert!(same_block.unwrap_err().contains("not moved"));
+        for no_price in [0.into(), serde_json::Value::Null] {
+            let result = usdc_prices(&response(no_price), 6);
+            assert!(result.unwrap_err().contains("USDC price"));
+        }
+    }
+
+    #[test]
+    fn a_missing_price_or_a_jump_is_not_quoted() {
+        let quotable = |price| quotable_price(Some(&price), Some(&1000));
+        assert_eq!(quotable(1100), Ok(1100));
+        assert_eq!(quotable(900), Ok(900));
+        for jump in [0, 899, 1101, u64::MAX] {
+            assert!(quotable(jump).unwrap_err().contains("jumped"), "{jump}");
+        }
+        assert_eq!(quotable_price(Some(&5), None), Ok(5));
+        assert!(quotable_price(None, Some(&1000)).is_err());
+    }
+
+    #[test]
     fn volume_tiers_never_cross_the_book() {
         let builder = MarketMakerQuote::builder()
             .maker_id("maker")
@@ -1229,9 +1361,13 @@ mod tests {
 
         assert_eq!(quote.bid_levels.len(), VOLUME_TIERS.len());
         for (bid, ask) in quote.bid_levels.iter().zip(&quote.ask_levels) {
-            assert!(bid.price < ask.price, "crossed: {bid:?} vs {ask:?}");
+            assert!(is_apart(bid, ask), "crossed: {bid:?} vs {ask:?}");
         }
         assert!(min_bid < max_ask);
+
+        // Half the spread minus the improvement: 10 - 7 basis points
+        let best = (quote.bid_levels[0].price, quote.ask_levels[0].price);
+        assert_eq!(best, (149_955_000, 150_045_000));
     }
 
     /// An unsigned swap with `fills` direct RFQ fills on SOL

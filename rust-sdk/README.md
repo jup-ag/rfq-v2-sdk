@@ -31,9 +31,9 @@ Required environment variables (the example exits with an error if any is missin
 
 `DATAPI_URL` is optional (default `https://datapi.jup.ag`).
 
-The example checks every swap before it signs it, see "Swap signing" in the [root README](../README.md).
-Prices come from DatAPI with no fallback: if the first fetch fails the example exits, and if a later
-refresh fails it sends no quotes until a fetch succeeds.
+The example checks every price before it quotes it and every swap before it signs it, see "Prices" and
+"Swap signing" in the [root README](../README.md). It has no fallback prices: if the first fetch fails,
+it exits.
 
 `MarketMakerQuote::builder()` now requires `sequence_number(..)` (it no longer defaults to 1).
 

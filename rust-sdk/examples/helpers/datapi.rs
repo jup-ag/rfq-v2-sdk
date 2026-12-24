@@ -3,16 +3,16 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::time::Duration;
 
-#[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenPriceData {
-    pub usd_price: f64,
-    pub block_id: u64,
-    pub decimals: u8,
-    pub price_change24h: f64,
+    pub usd_price: Option<f64>,
+    /// The block the price was computed at
+    pub block_id: Option<u64>,
 }
 
-pub type DatapiResponse = HashMap<String, TokenPriceData>;
+/// Prices by mint; a token without a reliable price is missing or empty
+pub type DatapiResponse = HashMap<String, Option<TokenPriceData>>;
 
 pub struct DatapiClient {
     client: reqwest::Client,
