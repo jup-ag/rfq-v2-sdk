@@ -190,9 +190,29 @@ class LiveBook(NamedTuple):
     asks: List[Tuple[int, int]]
     sent_at: float
     signed: Dict[str, int]  # base atoms signed since the quote was sent, per taker side
+    # The quote before: a customer may still be signing a swap that was built on it.
+    previous: Optional["LiveBook"] = None
 
 
 LiveBooks = Dict[Tuple[str, str], LiveBook]  # keyed by (base_mint, quote_mint)
+
+
+def is_apart(bid: Tuple[int, int], ask: Tuple[int, int]) -> bool:
+    """True if the ask stays above the bid even when we sign both at the edge of the tolerance."""
+    return bid[0] * (10_000 + PRICE_TOLERANCE_BP) < ask[0] * (10_000 - PRICE_TOLERANCE_BP)
+
+
+def set_live_book(live_books: LiveBooks, pair: Tuple[str, str], book: LiveBook) -> None:
+    """Replace the live levels for a pair with the ones just sent, and remember the ones before."""
+    last = live_books.get(pair)
+    if last:
+        # Who buys on one quote and sells on the other would win at our cost.
+        last = last._replace(
+            bids=[old for old in last.bids if all(is_apart(old, new) for new in book.asks)],
+            asks=[old for old in last.asks if all(is_apart(new, old) for new in book.bids)],
+            previous=None,
+        )
+    live_books[pair] = book._replace(previous=last)
 
 
 def refusal_reason(
@@ -222,22 +242,27 @@ def refusal_reason(
     if book is None:
         return f"pair {mints['base_mint']}/{mints['quote_mint']} is not quoted by us"
     # A quote from the future is expired too: our clock was set back, so its age is unknown.
-    if not 0 <= now - book.sent_at <= QUOTE_EXPIRY_SECS:
+    quotes = [q for q in (book.previous, book) if q and 0 <= now - q.sent_at <= QUOTE_EXPIRY_SECS]
+    if book not in quotes:
         return "our last quote has expired"
 
     fill = entry["fill"]
     if fill["expire_at"] > now + MAX_FILL_EXPIRY_SECS:
         return "fill expires too far in the future"
-    reason = price_reason(fill, book)
-    if reason is not None:
-        return reason
 
     side = fill["taker_side"]
-    signed = book.signed.get(side, 0) + traded_volume(fill)
-    if signed > sum(volume for _, volume in (book.asks if side == "Bid" else book.bids)):
-        return "our quoted volume is used up"
-    live_books[pair] = book._replace(signed={**book.signed, side: signed})
-    return None
+    # The quote before comes first: its volume is of use only while customers still sign on it.
+    for quote in quotes:
+        reason = price_reason(fill, quote)
+        signed = quote.signed.get(side, 0) + traded_volume(fill)
+        quoted = sum(volume for _, volume in (quote.asks if side == "Bid" else quote.bids))
+        if reason is None and signed > quoted:
+            reason = "our quoted volume is used up"
+        if reason is None:
+            counted = quote._replace(signed={**quote.signed, side: signed})
+            live_books[pair] = counted if quote is book else book._replace(previous=counted)
+            break
+    return reason
 
 
 def price_reason(fill: dict, book: LiveBook) -> Optional[str]:
@@ -622,9 +647,8 @@ async def run_quote_stream(
 
             try:
                 quote = builder.build()
-                live_books[key] = LiveBook(
-                    base.decimals, bids, asks, sent_at=time.time(), signed={}
-                )
+                book = LiveBook(base.decimals, bids, asks, sent_at=time.time(), signed={})
+                set_live_book(live_books, key, book)
                 await stream.send(quote)
                 logger.info(
                     "%s  Quote #%d sent (seq: %d) - %d levels, $%s-$%s",

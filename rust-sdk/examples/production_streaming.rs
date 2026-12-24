@@ -153,6 +153,8 @@ struct LiveBook {
     sent_at: u64,
     /// Base atoms signed since the quote was sent: [taker buys, taker sells]
     signed: [u128; 2],
+    /// The quote before: a customer may still be signing a swap that was built on it
+    previous: Option<Box<LiveBook>>,
 }
 
 impl LiveBook {
@@ -166,6 +168,7 @@ impl LiveBook {
             asks: quote.ask_levels.clone(),
             sent_at: now_secs(),
             signed: [0; 2],
+            previous: None,
         }
     }
 }
@@ -186,11 +189,32 @@ fn lock_books(books: &LiveBooks) -> std::sync::MutexGuard<'_, Vec<LiveBook>> {
     books.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Replace the live levels for a pair with the ones just sent
+/// True if the ask stays above the bid even when we sign both at the edge of the tolerance
+fn is_apart(bid: &PriceLevel, ask: &PriceLevel) -> bool {
+    let bp_scale = u128::from(BASIS_POINTS_SCALE);
+    u128::from(bid.price) * (bp_scale + PRICE_TOLERANCE_BP)
+        < u128::from(ask.price) * (bp_scale - PRICE_TOLERANCE_BP)
+}
+
+/// Replace the live levels for a pair with the ones just sent, and remember the ones before
 fn set_live_book(books: &LiveBooks, book: LiveBook) {
     let mut books = lock_books(books);
-    books.retain(|b| (&b.base_mint, &b.quote_mint) != (&book.base_mint, &book.quote_mint));
-    books.push(book);
+    let previous = books
+        .iter()
+        .position(|b| (&b.base_mint, &b.quote_mint) == (&book.base_mint, &book.quote_mint))
+        .map(|i| {
+            let mut last = LiveBook {
+                previous: None,
+                ..books.swap_remove(i)
+            };
+            // Who buys on one quote and sells on the other would win at our cost
+            last.asks
+                .retain(|old| book.bids.iter().all(|new| is_apart(new, old)));
+            last.bids
+                .retain(|old| book.asks.iter().all(|new| is_apart(old, new)));
+            Box::new(last)
+        });
+    books.push(LiveBook { previous, ..book });
 }
 
 fn now_secs() -> u64 {
@@ -253,11 +277,11 @@ fn check_fill_policy(
         .ok_or_else(|| format!("not quoting {}/{}", mints.base_mint, mints.quote_mint))?;
 
     // A quote from the future is expired too: our clock was set back, so its age is unknown
-    if !(book.sent_at..=book.sent_at + QUOTE_EXPIRY_SECS).contains(&now) {
+    let expired =
+        |quote: &LiveBook| !(quote.sent_at..=quote.sent_at + QUOTE_EXPIRY_SECS).contains(&now);
+    if expired(book) {
         return Err("our last quote has expired".to_string());
     }
-
-    check_fill_levels(fill, book)?;
 
     // The first signer pays the transaction fee, and that must not be us
     let required = usize::from(msg.header.num_required_signatures);
@@ -269,7 +293,16 @@ fn check_fill_policy(
         return Err("maker key is not a required signer".to_string());
     }
 
-    count_fill_volume(fill, analysis, book)
+    let take_from = |quote: &mut LiveBook| {
+        check_fill_levels(fill, quote)?;
+        count_fill_volume(fill, analysis, quote)
+    };
+    // The quote before comes first: its volume is of use only while customers still sign on it
+    let before = book.previous.as_deref_mut().filter(|quote| !expired(quote));
+    if before.is_some_and(|quote| take_from(quote).is_ok()) {
+        return Ok(());
+    }
+    take_from(book)
 }
 
 /// Count the fill against the volume of our quote, so that no quote is sold more than once
@@ -1001,7 +1034,16 @@ mod tests {
             asks: levels,
             sent_at: NOW,
             signed: [0; 2],
+            previous: None,
         }]
+    }
+
+    /// Two prices on each side, the second one is better for us
+    fn send_quote(books: &LiveBooks, bid: u64, ask: u64) {
+        let mut quote = book(&[(FILL_LOTS_IN_ATOMS, bid), (0, bid - 10)]).remove(0);
+        let asks = [(FILL_LOTS_IN_ATOMS, ask), (0, ask + 10)];
+        quote.asks = asks.map(|(v, p)| PriceLevel::new(v, p)).to_vec();
+        set_live_book(books, quote);
     }
 
     fn check(msg: &DecodedMessage, books: &[LiveBook]) -> Result<(), String> {
@@ -1107,6 +1149,80 @@ mod tests {
         assert_eq!(at(expiry), Ok(()));
         assert!(at(expiry + 1).unwrap_err().contains("expired"));
         assert!(at(NOW - 1).unwrap_err().contains("expired")); // our clock was set back
+    }
+
+    #[test]
+    fn signs_a_swap_on_the_quote_before_but_on_no_older_one() {
+        let msg = decoded_fill_tx();
+        let books = LiveBooks::default();
+        let sign = || check_fill_policy(&msg, MAKER, &mut lock_books(&books), NOW);
+        // Each swap trades 4 of the 1000 MCT that the first quote offers.
+        send_quote(&books, 199_990, 200_190);
+        for _ in 0..100 {
+            assert_eq!(sign(), Ok(()));
+        }
+        send_quote(&books, 199_900, 200_100);
+        for _ in 0..150 {
+            assert_eq!(sign(), Ok(()));
+        }
+        assert!(sign().unwrap_err().contains("price")); // the first quote is used up
+
+        send_quote(&books, 199_900, 200_100);
+        assert!(sign().unwrap_err().contains("price"));
+        let books = lock_books(&books);
+        assert!(books[0].previous.as_ref().unwrap().previous.is_none());
+    }
+
+    #[test]
+    fn a_swap_that_fits_both_quotes_counts_on_the_one_before_first() {
+        let msg = decoded_fill_tx();
+        let books = LiveBooks::default();
+        let sign = || check_fill_policy(&msg, MAKER, &mut lock_books(&books), NOW);
+        send_quote(&books, 199_990, 200_190);
+        send_quote(&books, 199_990, 200_190);
+        // Each quote has the volume for 250 swaps
+        for _ in 0..250 {
+            assert_eq!(sign(), Ok(()));
+        }
+        assert_eq!(lock_books(&books)[0].signed, [0; 2]);
+        for _ in 0..250 {
+            assert_eq!(sign(), Ok(()));
+        }
+        assert!(sign().unwrap_err().contains("used up"));
+    }
+
+    #[test]
+    fn the_quote_before_never_crosses_the_last_one() {
+        let books = LiveBooks::default();
+        let kept_after = |bid, ask| {
+            send_quote(&books, bid, ask);
+            let before = lock_books(&books)[0].previous.clone();
+            before.map(|quote| (quote.bids.len(), quote.asks.len()))
+        };
+        assert_eq!(kept_after(10_000, 10_020), None);
+        assert_eq!(kept_after(10_010, 10_030), Some((2, 2)));
+        // 2 basis points apart is too close: we sign both prices with 1 basis point of tolerance
+        assert_eq!(kept_after(10_028, 10_048), Some((2, 1))); // our best old ask is 10_030
+        assert_eq!(kept_after(10_010, 10_030), Some((1, 2))); // our best old bid is 10_028
+    }
+
+    #[test]
+    fn refuses_a_swap_on_the_quote_before_once_it_has_expired() {
+        let msg = decoded_fill_tx();
+        let result = |sent_at, last_sent_at| {
+            let mut books = book(&[(FILL_LOTS_IN_ATOMS, 150_000)]);
+            let mut before = book(&[(FILL_LOTS_IN_ATOMS, 199_990)]).remove(0);
+            before.sent_at = sent_at;
+            books[0].sent_at = last_sent_at;
+            books[0].previous = Some(Box::new(before));
+            check(&msg, &books)
+        };
+        let expired = NOW - QUOTE_EXPIRY_SECS - 1;
+        assert_eq!(result(expired + 1, NOW), Ok(()));
+        assert!(result(expired, NOW).unwrap_err().contains("price"));
+        // Our clock was set back between the two quotes
+        assert!(result(NOW + 1, NOW).unwrap_err().contains("price"));
+        assert!(result(NOW, expired).unwrap_err().contains("expired"));
     }
 
     #[test]
@@ -1245,7 +1361,7 @@ mod tests {
 
         assert_eq!(quote.bid_levels.len(), VOLUME_TIERS.len());
         for (bid, ask) in quote.bid_levels.iter().zip(&quote.ask_levels) {
-            assert!(bid.price < ask.price, "crossed: {bid:?} vs {ask:?}");
+            assert!(is_apart(bid, ask), "crossed: {bid:?} vs {ask:?}");
         }
         assert!(min_bid < max_ask);
 

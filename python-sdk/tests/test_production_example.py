@@ -195,6 +195,9 @@ def test_counts_the_traded_size_and_not_the_listed_levels():
         assert example.refusal_reason(_listed(lots), MAKER, books, NOW) is None
         # A refused swap does not count
         assert "used up" in example.refusal_reason(_listed(1001), MAKER, books, NOW)
+    # A new quote starts from zero.
+    example.set_live_book(books, (SOL, USDC), _live_books()[(SOL, USDC)])
+    assert example.refusal_reason(_listed(1000), MAKER, books, NOW) is None
 
 
 def test_counts_every_listed_level_when_the_size_is_unknown():
@@ -214,6 +217,75 @@ def test_refuses_a_swap_on_an_expired_quote():
     assert "expired" in example.refusal_reason(_decoded(), MAKER, _live_books(), expiry + 1)
     # Our clock was set back
     assert "expired" in example.refusal_reason(_decoded(), MAKER, _live_books(), NOW - 1)
+
+
+def _raised(book):
+    """The same quote after our price has gone up by 0.03 %, less than our spread."""
+    bids, asks = ([(p * 10_003 // 10_000, v) for p, v in side] for side in (book.bids, book.asks))
+    return book._replace(bids=bids, asks=asks)
+
+
+def test_signs_a_swap_on_the_quote_before_but_on_no_older_one():
+    books = _live_books()
+    raised = _raised(books[(SOL, USDC)])
+
+    def sign():
+        return example.refusal_reason(_listed(1000), MAKER, books, NOW)
+
+    # Each swap trades 1 of the 11 SOL that the first quote offers.
+    assert [sign() for _ in range(5)] == [None] * 5
+    example.set_live_book(books, (SOL, USDC), raised)
+    assert [sign() for _ in range(6)] == [None] * 6
+    assert "below our ask" in sign()  # the first quote is used up
+
+    example.set_live_book(books, (SOL, USDC), raised)
+    assert "below our ask" in sign()
+
+
+def test_a_swap_that_fits_both_quotes_counts_on_the_one_before_first():
+    books = _live_books()
+    example.set_live_book(books, (SOL, USDC), _live_books()[(SOL, USDC)])
+
+    def sign():
+        return example.refusal_reason(_listed(1000), MAKER, books, NOW)
+
+    assert [sign() for _ in range(11)] == [None] * 11  # all that one quote offers
+    assert books[(SOL, USDC)].signed == {}
+    assert [sign() for _ in range(11)] == [None] * 11
+    assert "used up" in sign()
+
+
+def test_the_quote_before_never_crosses_the_last_one():
+    books = {}
+
+    def kept_after(bid, ask):
+        # The second price of each side is better for us
+        levels = [(bid, 1), (bid - 10, 1)], [(ask, 1), (ask + 10, 1)]
+        book = example.LiveBook(9, *levels, sent_at=NOW, signed={})
+        example.set_live_book(books, (SOL, USDC), book)
+        before = books[(SOL, USDC)].previous
+        return before and (len(before.bids), len(before.asks))
+
+    assert kept_after(10_000, 10_020) is None
+    assert kept_after(10_010, 10_030) == (2, 2)
+    # 2 basis points apart is too close: we sign both prices with 1 basis point of tolerance
+    assert kept_after(10_028, 10_048) == (2, 1)  # our best old ask is 10_030
+    assert kept_after(10_010, 10_030) == (1, 2)  # our best old bid is 10_028
+
+
+def test_refuses_a_swap_on_the_quote_before_once_it_has_expired():
+    before = _live_books()[(SOL, USDC)]
+
+    def reason(sent_at, last_sent_at=NOW):
+        previous = before._replace(sent_at=sent_at)
+        last = _raised(before)._replace(sent_at=last_sent_at, previous=previous)
+        return example.refusal_reason(_decoded(), MAKER, {(SOL, USDC): last}, NOW)
+
+    assert reason(NOW - example.QUOTE_EXPIRY_SECS) is None
+    assert "below our ask" in reason(NOW - example.QUOTE_EXPIRY_SECS - 1)
+    # Our clock was set back between the two quotes
+    assert "below our ask" in reason(NOW + 1)
+    assert "expired" in reason(NOW, last_sent_at=NOW - example.QUOTE_EXPIRY_SECS - 1)
 
 
 def test_price_is_not_rounded_in_the_takers_favour():
@@ -383,12 +455,14 @@ def test_a_missing_price_or_a_jump_is_not_quoted():
 
 
 async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monkeypatch):
+    # The answer of the price service, and which pairs are quoted with or without a quote before
     rounds = [
-        ((2, {SOL: 100.0, MCT: 0.2}), {"SOL", "MCT"}),
-        ((3, {SOL: 100.0}), {"SOL"}),
-        ((4, {SOL: 150.0, MCT: 0.2}), {"MCT"}),  # SOL jumped
-        ((4, {SOL: 100.0, MCT: 0.2}), set()),  # the feed stands still
-        ((5, {SOL: 101.0, MCT: 0.2}), {"SOL", "MCT"}),
+        ((2, {SOL: 100.0, MCT: 0.2}), {"SOL": False, "MCT": False}),
+        ((3, {SOL: 100.0}), {"SOL": True}),
+        ((4, {SOL: 101.0, MCT: 0.2}), {"SOL": True, "MCT": False}),
+        ((5, {SOL: 150.0, MCT: 0.2}), {"MCT": True}),  # SOL jumped
+        ((5, {SOL: 100.0, MCT: 0.2}), {}),  # the feed stands still
+        ((6, {SOL: 102.0, MCT: 0.2}), {"SOL": False, "MCT": False}),
     ]
     symbols = {SOL: "SOL", MCT: "MCT"}
     stream, live_books, seen, numbers = AsyncMock(), {}, [], []
@@ -399,7 +473,7 @@ async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monk
             return
         quotes = [call.args[0] for call in stream.send.await_args_list]
         stream.send.reset_mock()
-        sent = {quote.token_pair.base_token.symbol for quote in quotes}
+        sent = [quote.token_pair.base_token.symbol for quote in quotes]
         numbers.extend(quote.sequence_number for quote in quotes)
         for quote in quotes:
             assert quote.quote_expiry_time == example.QUOTE_EXPIRY_SECS
@@ -409,7 +483,10 @@ async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monk
             assert book.bids == [(level.price, level.volume) for level in quote.bid_levels]
             assert book.asks == [(level.price, level.volume) for level in quote.ask_levels]
             assert abs(book.sent_at - example.time.time()) < 5
-        seen.append((sent, {symbols[base] for base, _ in live_books}))
+        kept = {symbols[base]: b.previous is not None for (base, _), b in live_books.items()}
+        assert sent == [symbol for symbol in symbols.values() if symbol in kept]
+        assert not any(b.previous and b.previous.previous for b in live_books.values())
+        seen.append(kept)
         if len(seen) > len(rounds):
             raise asyncio.CancelledError
 
@@ -419,5 +496,5 @@ async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monk
         await example.run_quote_stream(
             stream, 1, "maker", MAKER, _datapi(*answers), (1, {}), live_books
         )
-    assert seen == [(set(), set())] + [(quoted, quoted) for _, quoted in rounds]
-    assert numbers == list(range(1, 7))
+    assert seen == [{}] + [kept for _, kept in rounds]
+    assert numbers == list(range(1, 9))
