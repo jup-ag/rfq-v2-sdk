@@ -35,6 +35,8 @@ class DatapiClient:
     def __init__(self, host: str):
         self._host = host.rstrip("/")
         self._session = requests.Session()
+        # The service answers 403 to the default name of requests.
+        self._session.headers["User-Agent"] = "jupiter-rfq-sdk"
 
     def fetch_prices(self, token_ids: Iterable[str]) -> DatapiResponse:
         """Fetch prices for a list of token mints."""
@@ -45,9 +47,7 @@ class DatapiClient:
             url, headers={"accept": "application/json"}, timeout=REQUEST_TIMEOUT_SECS
         )
         if response.status_code != 200:
-            raise RuntimeError(
-                f"HTTP error {response.status_code}: {response.text}"
-            )
+            raise RuntimeError(f"HTTP error {response.status_code}")
 
         body = response.json()
         return {
