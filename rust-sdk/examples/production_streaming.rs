@@ -15,7 +15,8 @@ use solana_sdk::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::time::{sleep, Duration};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, Duration, Instant};
 use tracing::{error, info, warn, Level};
 
 #[derive(Debug)]
@@ -403,12 +404,15 @@ fn check_fill_levels(
     Ok(())
 }
 
-/// Fetch and parse address lookup tables; every table must be found
-async fn fetch_lookup_tables(
+/// How long a failed RPC request is repeated; Jupiter wants a swap back within 10 s
+const RPC_RETRY_TIME: Duration = Duration::from_secs(4);
+
+/// Ask the RPC for these accounts; the answer has one entry for each address
+async fn get_accounts(
     http: &reqwest::Client,
     rpc_url: &str,
     addresses: &[String],
-) -> Result<LookupTableMap, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -431,14 +435,30 @@ async fn fetch_lookup_tables(
     if let Some(err) = resp.get("error") {
         return Err(format!("RPC error: {err}").into());
     }
-    let values = resp["result"]["value"]
+    resp["result"]["value"]
         .as_array()
-        .filter(|v| v.len() == addresses.len())
-        .ok_or("unexpected getMultipleAccounts response")?;
+        .filter(|accounts| accounts.len() == addresses.len())
+        .cloned()
+        .ok_or_else(|| "unexpected getMultipleAccounts response".into())
+}
+
+/// Fetch and parse address lookup tables; every table must be found
+async fn fetch_lookup_tables(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    addresses: &[String],
+) -> Result<LookupTableMap, Box<dyn std::error::Error + Send + Sync>> {
+    let started = Instant::now();
+    let mut accounts = get_accounts(http, rpc_url, addresses).await;
+    // Every swap of a burst sends a request, and the RPC provider may refuse some of them
+    while accounts.is_err() && started.elapsed() < RPC_RETRY_TIME {
+        sleep(Duration::from_secs(1)).await;
+        accounts = get_accounts(http, rpc_url, addresses).await;
+    }
 
     let mut tables = LookupTableMap::new();
-    for (address, value) in addresses.iter().zip(values) {
-        let data = value["data"][0]
+    for (address, account) in addresses.iter().zip(accounts?) {
+        let data = account["data"][0]
             .as_str()
             .ok_or_else(|| format!("lookup table {address} not found"))?;
         let raw = BASE64_STANDARD.decode(data)?;
@@ -503,20 +523,62 @@ async fn process_and_sign_transaction(
     Ok(signed_tx_base64)
 }
 
-/// How long the swap stream may sit idle before it is considered unhealthy
-const SWAP_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Check and sign one swap; `None` if it is refused
+async fn answer_swap(
+    swap_uuid: String,
+    unsigned_tx: String,
+    keypair: Arc<Keypair>,
+    live_books: LiveBooks,
+    http: reqwest::Client,
+    rpc_url: String,
+) -> Option<MarketMakerSwap> {
+    match process_and_sign_transaction(
+        &swap_uuid,
+        &unsigned_tx,
+        &keypair,
+        &live_books,
+        &http,
+        &rpc_url,
+    )
+    .await
+    {
+        Ok(signed_transaction) => Some(MarketMakerSwap {
+            message_type: SwapMessageType::SwapSubmit as i32,
+            swap_uuid,
+            signed_transaction,
+        }),
+        Err(e) => {
+            error!("Refusing to sign swap {}: {}", swap_uuid, e);
+            None
+        }
+    }
+}
+
+/// How long a stream may stay silent before the bot stops
+const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Further swaps wait on the stream until one of these is done
+const MAX_PARALLEL_SWAPS: usize = 64;
+
+/// A ping or a pong
+fn keep_alive(message_type: SwapMessageType) -> MarketMakerSwap {
+    MarketMakerSwap {
+        message_type: message_type as i32,
+        ..Default::default()
+    }
+}
 
 /// Run the swap streaming loop; only ever returns an error, since the loop must not end
 async fn run_swap_stream(
     mut swap_stream: market_maker_client_sdk::streaming::SwapStreamHandle,
-    keypair: &Keypair,
-    live_books: &LiveBooks,
-    http: &reqwest::Client,
-    rpc_url: &str,
+    keypair: Arc<Keypair>,
+    live_books: LiveBooks,
+    http: reqwest::Client,
+    rpc_url: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut swap_count = 0;
-    let mut health_check_counter = 0;
-    let mut last_ping_time = tokio::time::Instant::now();
+    // One task per swap, so that a slow RPC request holds up no other swap
+    let mut answers = JoinSet::new();
+    let mut last_ping_time = Instant::now();
     let ping_interval = Duration::from_secs(10);
 
     info!("Swap stream started with keep-alive monitoring");
@@ -524,16 +586,15 @@ async fn run_swap_stream(
     let end_reason = loop {
         // Send periodic pings to keep connection alive
         if last_ping_time.elapsed() >= ping_interval {
-            let ping_message = MarketMakerSwap {
-                message_type: SwapMessageType::Ping as i32,
-                swap_uuid: String::default(),
-                signed_transaction: String::default(),
-            };
+            // The server answers every ping, so a long silence means that nobody is there
+            if !swap_stream.is_healthy(INACTIVITY_TIMEOUT).await {
+                break "the server has gone silent on the swap stream".to_string();
+            }
 
-            match swap_stream.send(ping_message).await {
+            match swap_stream.send(keep_alive(SwapMessageType::Ping)).await {
                 Ok(_) => {
                     info!("Sent ping to server");
-                    last_ping_time = tokio::time::Instant::now();
+                    last_ping_time = Instant::now();
                 }
                 Err(e) => {
                     error!("Failed to send ping: {}", e);
@@ -542,42 +603,42 @@ async fn run_swap_stream(
             }
         }
 
-        // Receive updates with timeout
-        match tokio::time::timeout(Duration::from_millis(100), swap_stream.receive_update()).await {
+        // Receive updates with timeout, and send back every swap as soon as it is signed
+        let next = tokio::time::timeout(Duration::from_millis(100), swap_stream.receive_update());
+        let received = tokio::select! {
+            Some(answer) = answers.join_next() => {
+                // Nothing to send for a refused swap, or for a task that panicked
+                if let Ok(Some(submit)) = answer {
+                    if let Err(e) = swap_stream.send(submit).await {
+                        error!("Failed to send signed tx: {}", e); // the next read tells why
+                    }
+                }
+                continue;
+            }
+            received = next, if answers.len() < MAX_PARALLEL_SWAPS => received,
+        };
+        match received {
             Ok(Ok(Some(update))) => {
-                health_check_counter += 1;
-
-                // Control messages `continue` so a burst of them cannot delay a
-                // queued SWAP_AVAILABLE behind the pacing sleep at the bottom.
                 match SwapMessageType::try_from(update.message_type) {
-                    Ok(SwapMessageType::Pong) => {
-                        info!("Received pong from server");
-                        continue;
+                    Ok(SwapMessageType::Ping) => {
+                        swap_stream.send(keep_alive(SwapMessageType::Pong)).await?
                     }
-                    Ok(SwapMessageType::ConnectionReady) => {
-                        info!(
-                            "Swap stream connection established: {}",
-                            update.status_message.as_deref().unwrap_or("Ready")
-                        );
-                        continue;
-                    }
-                    Ok(SwapMessageType::Error) => {
-                        error!(
-                            "Swap stream error: {}",
-                            update.status_message.as_deref().unwrap_or("Unknown error")
-                        );
-                        continue;
-                    }
-                    Ok(SwapMessageType::TransactionConfirmed) => {
-                        info!(
-                            "Transaction confirmed - UUID: {:?}, Signature: {:?}",
-                            update.swap_uuid, update.transaction_signature
-                        );
-                        continue;
-                    }
+                    Ok(SwapMessageType::Pong) => info!("Received pong from server"),
+                    Ok(SwapMessageType::ConnectionReady) => info!(
+                        "Swap stream connection established: {}",
+                        update.status_message.as_deref().unwrap_or("Ready")
+                    ),
+                    Ok(SwapMessageType::Error) => error!(
+                        "Swap stream error: {}",
+                        update.status_message.as_deref().unwrap_or("Unknown error")
+                    ),
+                    Ok(SwapMessageType::TransactionConfirmed) => info!(
+                        "Transaction confirmed - UUID: {:?}, Signature: {:?}",
+                        update.swap_uuid, update.transaction_signature
+                    ),
                     Ok(SwapMessageType::SwapAvailable) => {
                         let (Some(swap_uuid), Some(unsigned_tx)) =
-                            (&update.swap_uuid, &update.unsigned_transaction)
+                            (update.swap_uuid, update.unsigned_transaction)
                         else {
                             warn!("Received swap available message but missing swap details");
                             continue;
@@ -586,33 +647,18 @@ async fn run_swap_stream(
                         swap_count += 1;
                         info!("Swap #{}: {}", swap_count, swap_uuid);
 
-                        match process_and_sign_transaction(
+                        answers.spawn(answer_swap(
                             swap_uuid,
                             unsigned_tx,
-                            keypair,
-                            live_books,
-                            http,
-                            rpc_url,
-                        )
-                        .await
-                        {
-                            Ok(signed_tx) => {
-                                let submit = MarketMakerSwap {
-                                    message_type: SwapMessageType::SwapSubmit as i32,
-                                    swap_uuid: swap_uuid.clone(),
-                                    signed_transaction: signed_tx,
-                                };
-                                if let Err(e) = swap_stream.send(submit).await {
-                                    error!("Failed to send signed tx: {}", e);
-                                    break format!("failed to send signed tx: {e}");
-                                }
-                            }
-                            Err(e) => error!("Refusing to sign swap {}: {}", swap_uuid, e),
-                        }
+                            keypair.clone(),
+                            live_books.clone(),
+                            http.clone(),
+                            rpc_url.clone(),
+                        ));
                     }
-                    // Client -> server only; the server should never send these.
-                    Ok(kind @ (SwapMessageType::Ping | SwapMessageType::SwapSubmit)) => {
-                        warn!("Unexpected inbound swap message type: {:?}", kind)
+                    // Client -> server only; the server should never send this.
+                    Ok(SwapMessageType::SwapSubmit) => {
+                        warn!("Unexpected inbound swap message type: SwapSubmit")
                     }
                     Err(_) => warn!("Unknown swap message_type={}", update.message_type),
                 }
@@ -629,16 +675,6 @@ async fn run_swap_stream(
                 // Timeout occurred, continue loop
             }
         }
-
-        // Periodic health check
-        if health_check_counter >= 10 {
-            if !swap_stream.is_healthy(SWAP_INACTIVITY_TIMEOUT).await {
-                warn!("Swap stream health check failed - possible connection issue");
-            }
-            health_check_counter = 0;
-        }
-
-        sleep(Duration::from_millis(50)).await;
     };
 
     info!("Swap stream completed: {} swaps processed", swap_count);
@@ -735,10 +771,7 @@ async fn drain_quote_updates(
             Ok(Some(update)) => {
                 log_quote_update(&update);
             }
-            Ok(None) => {
-                warn!("Quote stream closed by server while draining updates");
-                break;
-            }
+            Ok(None) => return Err(MarketMakerError::streaming("quote stream closed by server")),
             // Timeout — no more pending updates
             Err(MarketMakerError::Timeout(_)) => break,
             Err(e) => return Err(e),
@@ -768,6 +801,9 @@ fn log_quote_update(update: &market_maker_client_sdk::QuoteUpdate) {
     }
 }
 
+/// Pause before every round of quotes; tests do not wait
+const QUOTE_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+
 /// Run the quote streaming loop — sends orderbooks for every pair that has a good price
 async fn run_quote_stream(
     mut stream: market_maker_client_sdk::streaming::QuoteStreamHandle,
@@ -783,10 +819,16 @@ async fn run_quote_stream(
 
     let end_reason = 'stream: loop {
         // Also before the first quote: DatAPI needs some seconds to move on from the first prices
-        sleep(Duration::from_secs(10)).await;
+        sleep(QUOTE_INTERVAL).await;
 
         // Handle any remaining incoming updates
         drain_quote_updates(&mut stream).await?;
+
+        // The server answers every quote, but it may be silent while we have no price to quote
+        let quoting = !lock_books(live_books).is_empty();
+        if quoting && !stream.is_healthy(INACTIVITY_TIMEOUT).await {
+            break "the server has gone silent on the quote stream".to_string();
+        }
 
         // Every quote carries a new price from DatAPI
         let prices = match fetch_token_prices(datapi_client, last_block).await {
@@ -858,7 +900,7 @@ async fn run_quote_stream(
 
     // Drain remaining updates
     info!("Draining quote stream...");
-    let drain_start = tokio::time::Instant::now();
+    let drain_start = Instant::now();
     while drain_start.elapsed() < Duration::from_secs(3) {
         match stream
             .receive_update_timeout(Duration::from_millis(200))
@@ -869,7 +911,10 @@ async fn run_quote_stream(
             }
             Ok(None) => break,
             Err(MarketMakerError::Timeout(_)) => continue,
-            Err(_) => break,
+            Err(e) => {
+                error!("Quote stream error: {}", e);
+                break;
+            }
         }
     }
 
@@ -903,7 +948,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Production Streaming Example - RFQv2 SDK");
 
     // Everything below is required; fail before connecting if anything is missing
-    let keypair = load_keypair()?;
+    let keypair = Arc::new(load_keypair()?);
     let auth_token = require_env("MM_AUTH_TOKEN")?;
     let maker_id = require_env("MM_MAKER_ID")?;
     let rpc_url = require_env("SOLANA_RPC_URL")?;
@@ -919,6 +964,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_http = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
+    // Otherwise a wrong address would show up only with the first swap
+    let usdc = get_accounts(&rpc_http, &rpc_url, &[SolanaTokens::USDC.to_string()])
+        .await
+        .map_err(|e| format!("SOLANA_RPC_URL does not work: {e}"))?;
+    if usdc[0].is_null() {
+        return Err("SOLANA_RPC_URL does not know the USDC mint, wrong cluster?".into());
+    }
 
     // Fetch initial prices from DatAPI; no fallback prices
     let first_prices = fetch_token_prices(&datapi_client, 0)
@@ -981,7 +1033,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &live_books,
             first_prices,
         ) => r,
-        r = run_swap_stream(swap_stream, &keypair, &live_books, &rpc_http, &rpc_url) => {
+        r = run_swap_stream(swap_stream, keypair, live_books.clone(), rpc_http, rpc_url) => {
             r.map_err(|e| e as Box<dyn std::error::Error>)
         }
     };
@@ -993,13 +1045,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use market_maker_client_sdk::market_maker::market_maker_ingestion_service_server::*;
+    use market_maker_client_sdk::market_maker::*;
     use solana_sdk::{
         hash::Hash,
         instruction::{AccountMeta, Instruction},
-        message::{v0, VersionedMessage},
+        message::{v0, AddressLookupTableAccount, VersionedMessage},
         pubkey::Pubkey,
         signature::Signature,
     };
+    use std::io::{Read, Write};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::{TcpListenerStream, UnboundedReceiverStream};
+    use tonic::{Request, Response, Status, Streaming};
 
     // Real mainnet fill from fill-decoder's tests: the taker sells 4 lots (4 MCT) at
     // 199_990 ticks (tick 1, lot 1_000_000, base decimals 6). Maker 917Y... signs in slot 1;
@@ -1385,7 +1444,23 @@ mod tests {
     }
 
     impl Swap {
-        fn to_base64(self) -> String {
+        /// Buys the 2 SOL of `sol_quote`: lot 1e6 and tick 1, so the price is px_ticks * 1000
+        fn buy(maker: Pubkey) -> Self {
+            let taker = Pubkey::new_unique();
+            Self {
+                taker,
+                maker,
+                payer: taker,
+                quote_mint: SolanaTokens::USDC,
+                side: Side::Bid,
+                px_ticks: 100_020, // 1 bp below our ask
+                lots: 2000,
+                lot_size: 1_000_000,
+                fills: 1,
+            }
+        }
+
+        fn to_base64(self, tables: &[AddressLookupTableAccount]) -> String {
             let key = |s: &str| s.parse::<Pubkey>().unwrap();
             let token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
             let mut accounts = vec![
@@ -1418,7 +1493,8 @@ mod tests {
             };
             let instructions = vec![fill; self.fills];
             let message =
-                v0::Message::try_compile(&self.payer, &instructions, &[], Hash::default()).unwrap();
+                v0::Message::try_compile(&self.payer, &instructions, tables, Hash::default())
+                    .unwrap();
             let transaction = VersionedTransaction {
                 signatures: vec![Signature::default(); 2],
                 message: VersionedMessage::V0(message),
@@ -1427,10 +1503,9 @@ mod tests {
         }
     }
 
-    /// Runs the real signing function; every refusal below would otherwise move our money.
-    #[tokio::test]
-    async fn signs_only_our_slot_and_only_a_fill_of_our_live_quote() {
-        let quote = MarketMakerQuote::builder()
+    /// We buy 1 SOL and sell 2 SOL
+    fn sol_quote() -> MarketMakerQuote {
+        MarketMakerQuote::builder()
             .maker_id("maker")
             .sol_usdc_pair()
             .sequence_number(1)
@@ -1439,28 +1514,22 @@ mod tests {
             .bid_level(SOL_SCALE, 99_970_000)
             .ask_level(2 * SOL_SCALE, 100_030_000)
             .build()
-            .unwrap();
-        let (keypair, taker) = (Keypair::new(), Keypair::new().pubkey());
+            .unwrap()
+    }
+
+    /// Runs the real signing function; every refusal below would otherwise move our money.
+    #[tokio::test]
+    async fn signs_only_our_slot_and_only_a_fill_of_our_live_quote() {
+        let (quote, keypair) = (sol_quote(), Keypair::new());
         let us = keypair.pubkey();
         let (books, http) = (LiveBooks::default(), reqwest::Client::new());
         let sign = |swap: Swap| {
             let (keypair, books, http) = (&keypair, &books, &http);
-            let tx = swap.to_base64();
+            let tx = swap.to_base64(&[]);
             async move { process_and_sign_transaction("id", &tx, keypair, books, http, "").await }
         };
 
-        // Lot 1e6 and tick 1: the price is px_ticks * 1000, and 1000 lots are 1 SOL.
-        let buy = Swap {
-            taker,
-            maker: us,
-            payer: taker,
-            quote_mint: SolanaTokens::USDC,
-            side: Side::Bid,
-            px_ticks: 100_020, // 1 bp below our ask
-            lots: 2000,
-            lot_size: 1_000_000,
-            fills: 1,
-        };
+        let buy = Swap::buy(us);
         let sell = Swap {
             side: Side::Ask,
             px_ticks: 99_979, // 1 bp above our bid
@@ -1491,7 +1560,9 @@ mod tests {
             ("not quoting", buy, &|s| {
                 s.quote_mint = SolanaTokens::SPL_TOKEN
             }),
-            ("fill_authority", buy, &|s| (s.taker, s.maker) = (us, taker)),
+            ("fill_authority", buy, &|s| {
+                (s.taker, s.maker) = (us, s.taker)
+            }),
             ("fee payer", buy, &|s| s.payer = us),
             ("required signer", buy, &|s| s.maker = Pubkey::new_unique()),
         ];
@@ -1504,5 +1575,291 @@ mod tests {
         // They did not count, so all our volume is still there
         sign(buy).await.unwrap();
         sign(sell).await.unwrap();
+    }
+
+    /// An RFQ server that sends these swap messages and passes on what the bot sends
+    struct RfqServer {
+        updates: Vec<SwapUpdate>,
+        answers: mpsc::UnboundedSender<MarketMakerSwap>,
+        quotes: mpsc::UnboundedSender<MarketMakerQuote>,
+    }
+
+    #[tonic::async_trait]
+    impl MarketMakerIngestionService for RfqServer {
+        type StreamQuotesStream = UnboundedReceiverStream<Result<QuoteUpdate, Status>>;
+        type StreamSwapStream = UnboundedReceiverStream<Result<SwapUpdate, Status>>;
+
+        async fn stream_swap(
+            &self,
+            request: Request<Streaming<MarketMakerSwap>>,
+        ) -> Result<Response<Self::StreamSwapStream>, Status> {
+            let (updates, receiver) = mpsc::unbounded_channel();
+            for update in self.updates.clone() {
+                updates.send(Ok(update)).unwrap();
+            }
+            let (mut inbound, answers) = (request.into_inner(), self.answers.clone());
+            tokio::spawn(async move {
+                let pass_on = async {
+                    while let Ok(Some(answer)) = inbound.message().await {
+                        let _ = answers.send(answer);
+                    }
+                };
+                tokio::select! { () = pass_on => {}, () = answers.closed() => {} }
+                drop(updates); // the stream stays open until here
+            });
+            Ok(Response::new(UnboundedReceiverStream::new(receiver)))
+        }
+
+        async fn stream_quotes(
+            &self,
+            request: Request<Streaming<MarketMakerQuote>>,
+        ) -> Result<Response<Self::StreamQuotesStream>, Status> {
+            let (updates, receiver) = mpsc::unbounded_channel();
+            let (mut inbound, quotes) = (request.into_inner(), self.quotes.clone());
+            tokio::spawn(async move {
+                while let Ok(Some(quote)) = inbound.message().await {
+                    let _ = quotes.send(quote);
+                }
+                drop(updates); // the stream stays open until here
+            });
+            Ok(Response::new(UnboundedReceiverStream::new(receiver)))
+        }
+
+        async fn get_last_sequence_number(
+            &self,
+            _: Request<SequenceNumberRequest>,
+        ) -> Result<Response<SequenceNumberResponse>, Status> {
+            unimplemented!()
+        }
+
+        async fn get_all_orderbooks(
+            &self,
+            _: Request<GetAllOrderbooksRequest>,
+        ) -> Result<Response<GetAllOrderbooksResponse>, Status> {
+            unimplemented!()
+        }
+
+        async fn get_quotes(
+            &self,
+            _: Request<GetQuotesRequest>,
+        ) -> Result<Response<GetQuotesResponse>, Status> {
+            unimplemented!()
+        }
+    }
+
+    fn swap_update(uuid: &str, transaction: String) -> SwapUpdate {
+        SwapUpdate {
+            message_type: SwapMessageType::SwapAvailable as i32,
+            swap_uuid: Some(uuid.to_string()),
+            unsigned_transaction: Some(transaction),
+            ..Default::default()
+        }
+    }
+
+    /// Runs the bot with an RPC that never answers; returns what it sends to the server
+    async fn answers_to(
+        keypair: Arc<Keypair>,
+        updates: Vec<SwapUpdate>,
+    ) -> mpsc::UnboundedReceiver<MarketMakerSwap> {
+        let books = LiveBooks::default();
+        set_live_book(&books, LiveBook::from_quote(&sol_quote()));
+        // Accepts requests and never answers them
+        let rpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_url = format!("http://{}", rpc.local_addr().unwrap());
+
+        let (mut client, answers, _) = connect(updates).await;
+        let stream = client.start_swap_streaming().await.unwrap();
+        let http = reqwest::Client::new();
+        tokio::spawn(async move {
+            let _rpc = rpc;
+            run_swap_stream(stream, keypair, books, http, rpc_url).await
+        });
+        answers
+    }
+
+    /// Starts the server; returns a client and what the server receives
+    async fn connect(
+        updates: Vec<SwapUpdate>,
+    ) -> (
+        MarketMakerClient,
+        mpsc::UnboundedReceiver<MarketMakerSwap>,
+        mpsc::UnboundedReceiver<MarketMakerQuote>,
+    ) {
+        let (answers, all_answers) = mpsc::unbounded_channel();
+        let (quotes, all_quotes) = mpsc::unbounded_channel();
+        let service = RfqServer {
+            updates,
+            answers,
+            quotes,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(MarketMakerIngestionServiceServer::new(service))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+
+        let config = ClientConfig::new(endpoint);
+        let client = MarketMakerClient::connect_with_config(config)
+            .await
+            .unwrap();
+        (client, all_answers, all_quotes)
+    }
+
+    /// A pair without a new and good price gets no quote and no signature
+    #[tokio::test]
+    async fn each_round_quotes_and_keeps_only_the_pairs_with_a_good_price() {
+        let (sol, mct) = (SolanaTokens::SOL, SolanaTokens::SPL_TOKEN);
+        // Block, SOL price and MCT price of each answer, and the pairs to quote then
+        let rounds = [
+            (2, 109.0, 0.2, vec![sol, mct]),
+            (2, 109.0, 0.2, vec![]), // the same answer again
+            (3, 118.0, 0.0, vec![sol]),
+            (4, 140.0, 0.2, vec![mct]),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let datapi = format!("http://{}", listener.local_addr().unwrap());
+        let datapi = DatapiClient::new(&datapi).unwrap();
+        let (mut client, _, mut quotes) = connect(vec![]).await;
+        let stream = client.start_streaming().await.unwrap();
+        let books = LiveBooks::default();
+        let first = [(sol, 100_000_000), (mct, 200_000)].map(|(mint, price)| (mint.into(), price));
+        let bot = run_quote_stream(stream, 1, "", "", &datapi, &books, (1, first.into()));
+
+        let service = async {
+            let (mut request, _) = listener.accept().await.unwrap();
+            let mut sequence_numbers = Vec::new();
+            for (block, sol_price, mct_price, quoted) in rounds {
+                let body = serde_json::json!({
+                    sol: {"usdPrice": sol_price, "blockId": block},
+                    mct: {"usdPrice": mct_price, "blockId": block},
+                    SolanaTokens::USDC: {"usdPrice": 1.0, "blockId": block},
+                })
+                .to_string();
+                let head = format!("connection: close\r\ncontent-length: {}", body.len());
+                let _ = request.read(&mut [0; 4096]).await.unwrap();
+                let answer = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n{body}");
+                request.write_all(answer.as_bytes()).await.unwrap();
+                (request, _) = listener.accept().await.unwrap(); // the next round has begun
+
+                let mut sent = Vec::new();
+                while let Ok(quote) = quotes.try_recv() {
+                    assert_eq!(quote.quote_expiry_time, QUOTE_EXPIRY_SECS);
+                    sequence_numbers.push(quote.sequence_number);
+                    sent.push(quote.token_pair.base_token.address);
+                }
+                assert_eq!(sent, quoted);
+                let live: Vec<_> = lock_books(&books)
+                    .iter()
+                    .map(|b| b.base_mint.clone())
+                    .collect();
+                assert_eq!(live, quoted);
+                assert!(lock_books(&books).iter().all(|b| b.sent_at <= now_secs()));
+            }
+            assert_eq!(sequence_numbers, [1, 2, 3, 4]);
+        };
+        tokio::select! {
+            end = bot => panic!("{end:?}"),
+            () = service => {}
+        }
+    }
+
+    fn ping() -> SwapUpdate {
+        SwapUpdate {
+            message_type: SwapMessageType::Ping as i32,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_swap_that_waits_for_the_rpc_holds_up_nothing_else() {
+        let keypair = Arc::new(Keypair::new());
+        let good = Swap::buy(keypair.pubkey()).to_base64(&[]);
+        let updates = vec![
+            swap_update("needs a lookup table", FILL_TX_BASE64.to_string()),
+            swap_update("good", good),
+            ping(),
+        ];
+        let mut answers = answers_to(keypair, updates).await;
+
+        let mut answered = Vec::new();
+        for _ in 0..2 {
+            let answer = tokio::time::timeout(Duration::from_secs(5), answers.recv());
+            let answer = answer.await.expect("no answer").unwrap();
+            answered.push((answer.message_type(), answer.swap_uuid));
+        }
+        answered.sort_by_key(|(message_type, _)| *message_type as i32);
+        assert_eq!(answered[0], (SwapMessageType::Pong, String::new()));
+        assert_eq!(
+            answered[1],
+            (SwapMessageType::SwapSubmit, "good".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn stops_when_the_server_ends_the_swap_stream() {
+        let (mut client, answers, _) = connect(vec![]).await;
+        let stream = client.start_swap_streaming().await.unwrap();
+        drop(answers); // the server ends the stream
+        let (keypair, books) = (Arc::new(Keypair::new()), LiveBooks::default());
+        let bot = run_swap_stream(
+            stream,
+            keypair,
+            books,
+            reqwest::Client::new(),
+            String::new(),
+        );
+        let end = tokio::time::timeout(Duration::from_secs(5), bot).await;
+        let reason = end.expect("went on").unwrap_err().to_string();
+        assert!(reason.contains("closed by server"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn reads_nothing_while_the_limit_of_swaps_is_reached() {
+        let slow = swap_update("needs a lookup table", FILL_TX_BASE64.to_string());
+        let mut updates = vec![slow; MAX_PARALLEL_SWAPS];
+        updates.push(ping());
+        let mut answers = answers_to(Arc::new(Keypair::new()), updates).await;
+        let pong = tokio::time::timeout(Duration::from_millis(500), answers.recv());
+        assert!(pong.await.is_err(), "went on reading");
+    }
+
+    #[tokio::test]
+    async fn reads_a_lookup_table_and_repeats_a_request_that_the_rpc_refuses() {
+        // The quote mint of the swap is only in the lookup table
+        let table = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![SolanaTokens::USDC.parse().unwrap()],
+        };
+        let rpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_url = format!("http://{}", rpc.local_addr().unwrap());
+        let usdc = table.addresses[0];
+        std::thread::spawn(move || {
+            let data = BASE64_STANDARD.encode([&[0; 56], &usdc.to_bytes()[..]].concat());
+            let found = serde_json::json!({"result": {"value": [{"data": [data]}]}}).to_string();
+            let answers = [
+                ("429 Too Many Requests", ""),
+                ("200 OK", r#"{"error":{"code":-32005}}"#),
+                ("200 OK", &found),
+            ];
+            for (status, body) in answers {
+                let (mut socket, _) = rpc.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]).unwrap();
+                let head = format!("connection: close\r\ncontent-length: {}", body.len());
+                write!(socket, "HTTP/1.1 {status}\r\n{head}\r\n\r\n{body}").unwrap();
+            }
+        });
+        let (keypair, books) = (Keypair::new(), LiveBooks::default());
+        set_live_book(&books, LiveBook::from_quote(&sol_quote()));
+        let tx = Swap::buy(keypair.pubkey()).to_base64(&[table]);
+        assert!(!fill_decoder::decode_transaction_base64(&tx)
+            .unwrap()
+            .message
+            .address_table_lookups
+            .is_empty());
+        let http = reqwest::Client::new();
+        let signed = process_and_sign_transaction("id", &tx, &keypair, &books, &http, &rpc_url);
+        signed.await.unwrap();
     }
 }

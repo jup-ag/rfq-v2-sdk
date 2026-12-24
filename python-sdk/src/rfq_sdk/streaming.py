@@ -7,6 +7,7 @@ real-time updates.
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import AsyncIterator, Optional, Union
@@ -54,7 +55,8 @@ class StreamConfig:
 class ConnectionStats:
     """Generic connection statistics for monitoring stream health.
 
-    ``connected_at`` and ``last_activity`` are :class:`datetime` instances.
+    ``connected_at`` and ``last_activity`` (the last message from the server)
+    are :class:`datetime` instances.
     """
 
     messages_sent: int = 0
@@ -68,7 +70,6 @@ class ConnectionStats:
 
     def message_sent(self) -> None:
         self.messages_sent += 1
-        self.activity()
 
     def update_received(self) -> None:
         self.updates_received += 1
@@ -112,6 +113,7 @@ class StreamHandle:
         self._is_closed = False
         self._stats = ConnectionStats()
         self._stats_lock = asyncio.Lock()
+        self._last_update = time.monotonic()  # the wall clock can jump
         # Cancelling a pending grpc.aio read() cancels the whole call, so a
         # single task owns the read and timeouts only cancel the queue wait.
         # Bounded so a caller that never receives backpressures the reader (as gRPC flow control did).
@@ -132,6 +134,7 @@ class StreamHandle:
                 update = await self._update_stream.read()
                 if update is None or update is grpc.aio.EOF:
                     break
+                self._last_update = time.monotonic()
                 await self._inbox.put(update)
         except asyncio.CancelledError:
             self._put_end_nowait()
@@ -233,16 +236,13 @@ class StreamHandle:
             )
 
     async def is_healthy(self, config: Optional[StreamConfig] = None) -> bool:
-        """Return ``True`` while the stream has had recent activity.
+        """Return ``True`` while the server has sent something recently.
 
         Uses :attr:`StreamConfig.inactivity_timeout`.
         """
         cfg = config or self._config
-        async with self._stats_lock:
-            since = self._stats.time_since_last_activity()
-            if since is not None:
-                return since <= cfg.inactivity_timeout
-            return self._stats.elapsed() < cfg.inactivity_timeout
+        silent_for = time.monotonic() - self._last_update
+        return silent_for <= cfg.inactivity_timeout.total_seconds()
 
     async def updates(self) -> AsyncIterator[InboundUpdate]:
         """Async generator yielding updates until the stream ends."""
