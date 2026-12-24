@@ -7,6 +7,7 @@ the client receives it with stats updated correctly.
 
 import asyncio
 import socket
+from datetime import timedelta
 
 import grpc
 import pytest
@@ -16,7 +17,7 @@ from rfq_sdk.protos.market_maker_pb2_grpc import (
     MarketMakerIngestionServiceServicer,
     add_MarketMakerIngestionServiceServicer_to_server,
 )
-from rfq_sdk import MarketMakerClient, MarketMakerQuoteBuilder, MarketMakerSwap
+from rfq_sdk import MarketMakerClient, MarketMakerQuoteBuilder, MarketMakerSwap, StreamConfig
 from rfq_sdk.streaming import swap_update_helpers, update_helpers
 
 
@@ -199,6 +200,29 @@ async def test_send_after_server_abort_raises(echo_endpoint):
         await asyncio.sleep(0.5)
         with pytest.raises(StreamingError):
             await stream.send(_quote(2))
+    finally:
+        await stream.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_only_messages_from_the_server_are_a_sign_of_life(echo_endpoint):
+    client = await MarketMakerClient.connect(echo_endpoint)
+    stream = await client.start_streaming()
+    config = StreamConfig(inactivity_timeout=timedelta(seconds=0.2))
+    try:
+        await asyncio.sleep(0.3)
+        await stream.send(_quote())
+        assert not await stream.is_healthy(config)
+
+        while stream._inbox.empty():
+            await asyncio.sleep(0.01)
+        assert await stream.is_healthy(config)  # the answer counts before somebody reads it
+
+        assert await stream.receive_update_timeout(2.0) is not None
+        # As if the wall clock had been set forward, like at the start of daylight saving time
+        stream._stats.last_activity -= timedelta(hours=1)
+        assert await stream.is_healthy(config)
     finally:
         await stream.close()
         await client.close()

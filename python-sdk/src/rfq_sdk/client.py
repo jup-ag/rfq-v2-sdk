@@ -24,6 +24,7 @@ from .error import (
     ConfigurationError,
     ConnectionError as MMConnectionError,
     GrpcError,
+    MarketMakerError,
 )
 from .streaming import (
     QuoteStreamHandle,
@@ -98,8 +99,8 @@ class MarketMakerClient:
 
     async def _establish_connection(self) -> None:
         endpoint = self.config.endpoint
-        if not endpoint:
-            raise ConfigurationError("Invalid endpoint: empty")
+        if not endpoint.startswith(("https://", "http://")):
+            raise ConfigurationError("Invalid endpoint: must start with https:// or http://")
         endpoint = endpoint.rstrip("/")  # otherwise the slash becomes part of the host name
 
         try:
@@ -112,9 +113,7 @@ class MarketMakerClient:
                 )
             else:
                 logger.debug("Using HTTP/2 connection (plain text for development)")
-                target = endpoint
-                if target.startswith("http://"):
-                    target = target[len("http://") :]
+                target = endpoint[len("http://") :]
                 self._channel = grpc.aio.insecure_channel(
                     target, options=_KEEPALIVE_OPTIONS
                 )
@@ -214,12 +213,9 @@ class MarketMakerClient:
             )
             return response.last_sequence_number
 
-        logger.warning(
-            "Failed to get sequence number for maker %s: %s",
-            maker_id,
-            response.message,
+        raise MarketMakerError(
+            f"Failed to get the last sequence number for maker {maker_id}: {response.message}"
         )
-        return 0
 
     async def get_quotes(
         self, token_pair: TokenPair, auth_token: Optional[str] = None
