@@ -53,6 +53,17 @@ What to know before you run them with real money:
 - Keep the clock of your machine in sync. When it is more than 5 seconds behind, good swaps are refused.
   When it is ahead, the examples sign swaps that stay valid for longer.
 
+## Prices
+
+Both examples ask DatAPI for new prices before every quote and convert them from dollars to USDC.
+They neither quote nor sign for a pair that has no good price at that moment: the request fails, the
+feed stands still, the token has no price, or its price is more than 10 % away from the last good one.
+After a real move of that size, restart the example to accept the new price.
+
+The examples check that the block number of the SOL price grows from request to request, not how old a
+price is. The price of another token comes from its last trade, which can be up to 7 days ago: check its
+`blockId` too before you quote a token that trades rarely.
+
 ## SDKs
 
 ### Rust SDK

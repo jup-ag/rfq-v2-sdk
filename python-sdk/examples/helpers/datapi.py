@@ -19,13 +19,11 @@ class TokenPriceData:
     Mirrors the Rust ``TokenPriceData`` struct.
     """
 
-    usd_price: float
-    block_id: int
-    decimals: int
-    price_change24h: float
+    usd_price: float  # 0 if the service has no reliable price
+    block_id: int  # the block the price was computed at
 
 
-# Mirrors Rust's ``DatapiResponse = HashMap<String, TokenPriceData>``.
+# Mirrors Rust's ``DatapiResponse``; a token that the service answers with null is left out.
 DatapiResponse = Dict[str, TokenPriceData]
 
 
@@ -52,12 +50,11 @@ class DatapiClient:
         body = response.json()
         return {
             token: TokenPriceData(
-                usd_price=float(data.get("usdPrice", 0.0)),
-                block_id=int(data.get("blockId", 0)),
-                decimals=int(data.get("decimals", 0)),
-                price_change24h=float(data.get("priceChange24h", 0.0)),
+                usd_price=float(data.get("usdPrice") or 0),
+                block_id=int(data.get("blockId") or 0),
             )
             for token, data in body.items()
+            if data
         }
 
 

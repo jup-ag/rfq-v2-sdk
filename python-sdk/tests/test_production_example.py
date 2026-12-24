@@ -1,4 +1,4 @@
-"""Tests for the signing policy in ``examples/production_streaming.py``."""
+"""Unit tests for the example bot ``examples/production_streaming.py``."""
 
 import asyncio
 import base64
@@ -19,9 +19,11 @@ from solders.transaction import VersionedTransaction
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 
 import production_streaming as example  # noqa: E402
+from helpers.datapi import DatapiClient, TokenPriceData  # noqa: E402
 
 MAKER = "MakerPubkey1111111111111111111111111111111111"
 SOL, USDC = example.SolanaTokens.SOL, example.SolanaTokens.USDC
+MCT = example.SolanaTokens.SPL_TOKEN
 ONE_SOL = 10**9
 NOW = 1_700_000_000
 
@@ -316,3 +318,106 @@ async def test_main_checks_its_tools_hides_the_secrets_and_exits_with_an_error(m
     assert await asyncio.wait_for(example.main(), 5) == 1
     example.require_decoder.assert_called_once()
     assert not {"SOLANA_PRIVATE_KEY", "MM_AUTH_TOKEN"} & set(os.environ)
+
+
+def _datapi(*answers):
+    """A price service with one ``(block, {mint: dollars})`` per request."""
+    return Mock(
+        fetch_prices=Mock(
+            side_effect=[
+                *(
+                    {mint: TokenPriceData(usd, block) for mint, usd in prices.items()}
+                    for block, prices in answers
+                ),
+                pytest.fail.Exception("asked for more prices than expected"),
+            ]
+        )
+    )
+
+
+def test_prices_are_in_usdc_and_leave_out_tokens_without_a_price():
+    # USDC fell to $0.88 in March 2023.
+    good = (7, {SOL: 88.0, USDC: 0.88, MCT: 0.0})
+    assert example.fetch_token_prices(_datapi(good), 6) == (7, {SOL: 100_000_000, USDC: 1_000_000})
+
+    for reason, answer in [
+        ("not moved", good),
+        ("SOL price", (8, {USDC: 1.0})),
+        ("USDC price", (8, {SOL: 88.0})),
+        ("USDC price", (8, {SOL: 88.0, USDC: 0.0})),
+    ]:
+        with pytest.raises(RuntimeError, match=reason):
+            example.fetch_token_prices(_datapi(answer), 7)
+
+
+def test_quotes_half_the_spread_minus_the_improvement_away_from_the_price():
+    _, bids, asks = example._build_volume_tiers(Mock(), 100 * example.PRICE_SCALE)
+    assert (bids[0][0], asks[0][0]) == (99_970_000, 100_030_000)  # 10 - 7 basis points
+
+
+def test_datapi_client_reads_tokens_without_a_price():
+    client = DatapiClient("http://localhost")
+    assert "requests" not in client._session.headers["User-Agent"]  # DatAPI answers it with 403
+    client._session = Mock()
+    client._session.get.return_value = Mock(
+        status_code=200,
+        json=lambda: {
+            SOL: {"usdPrice": 60.5, "blockId": 7, "decimals": None},
+            "empty": {"usdPrice": None, "blockId": None},
+            MCT: None,
+        },
+    )
+    assert client.fetch_prices([SOL, "empty", MCT]) == {
+        SOL: TokenPriceData(60.5, 7),
+        "empty": TokenPriceData(0.0, 0),
+    }
+
+
+def test_a_missing_price_or_a_jump_is_not_quoted():
+    for price in (900, 1000, 1100):
+        assert example.price_problem(price, 1000) is None
+    for price in (1, 899, 1101, 10**30):
+        assert "jumped" in example.price_problem(price, 1000)
+    assert example.price_problem(5, None) is None
+    assert example.price_problem(None, 1000) == "no price"
+
+
+async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monkeypatch):
+    rounds = [
+        ((2, {SOL: 100.0, MCT: 0.2}), {"SOL", "MCT"}),
+        ((3, {SOL: 100.0}), {"SOL"}),
+        ((4, {SOL: 150.0, MCT: 0.2}), {"MCT"}),  # SOL jumped
+        ((4, {SOL: 100.0, MCT: 0.2}), set()),  # the feed stands still
+        ((5, {SOL: 101.0, MCT: 0.2}), {"SOL", "MCT"}),
+    ]
+    symbols = {SOL: "SOL", MCT: "MCT"}
+    stream, live_books, seen, numbers = AsyncMock(), {}, [], []
+    stream.receive_update_timeout.side_effect = example.StreamTimeoutError("nothing to drain")
+
+    async def between_rounds(seconds):
+        if seconds < 1:
+            return
+        quotes = [call.args[0] for call in stream.send.await_args_list]
+        stream.send.reset_mock()
+        sent = {quote.token_pair.base_token.symbol for quote in quotes}
+        numbers.extend(quote.sequence_number for quote in quotes)
+        for quote in quotes:
+            assert quote.quote_expiry_time == example.QUOTE_EXPIRY_SECS
+            base = quote.token_pair.base_token
+            book = live_books[(base.address, USDC)]
+            assert book.base_decimals == base.decimals
+            assert book.bids == [(level.price, level.volume) for level in quote.bid_levels]
+            assert book.asks == [(level.price, level.volume) for level in quote.ask_levels]
+            assert abs(book.sent_at - example.time.time()) < 5
+        seen.append((sent, {symbols[base] for base, _ in live_books}))
+        if len(seen) > len(rounds):
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(example.asyncio, "sleep", between_rounds)
+    answers = [(block, {USDC: 1.0, **prices}) for (block, prices), _ in rounds]
+    with pytest.raises(asyncio.CancelledError):
+        await example.run_quote_stream(
+            stream, 1, "maker", MAKER, _datapi(*answers), (1, {}), live_books
+        )
+    assert seen == [(set(), set())] + [(quoted, quoted) for _, quoted in rounds]
+    assert numbers == list(range(1, 7))

@@ -40,6 +40,7 @@ from rfq_sdk import (  # noqa: E402
     SwapMessageType,
     Token,
     TokenPair,
+    TokenPairHelper,
 )
 from rfq_sdk import TimeoutError as StreamTimeoutError  # noqa: E402
 from rfq_sdk.streaming import (  # noqa: E402
@@ -89,6 +90,8 @@ VOLUME_TIERS: List[Tuple[int, int]] = [
     (5000 * SOL_SCALE, 60),
 ]
 
+# A price that moved further than this since the last good one is not quoted.
+MAX_PRICE_JUMP_PERCENT = 10
 # Short so a slow decode cannot starve the swap loop's pings.
 DECODE_TIMEOUT_SECS = 5
 # Absorbs the server rounding our price to ticks; never taken from the transaction.
@@ -105,21 +108,45 @@ ADVANCE_NONCE_DATA = b"\x04\x00\x00\x00"
 # Pricing helpers
 # ---------------------------------------------------------------------------
 
-def fetch_token_prices(datapi: DatapiClient) -> Tuple[int, int]:
-    """Fetch USD prices for SOL and the custom SPL token. Mirrors Rust helper."""
-    response = datapi.fetch_prices([SolanaTokens.SOL, SolanaTokens.SPL_TOKEN])
+Prices = Dict[str, int]  # USDC prices by mint, scaled by PRICE_SCALE
 
-    sol_data = response.get(SolanaTokens.SOL)
-    if sol_data is None:
+
+def fetch_token_prices(datapi: DatapiClient, last_block: int) -> Tuple[int, Prices]:
+    """Fetch the block of the DatAPI prices and the prices, without the tokens that have none.
+
+    Raises if they are not newer than ``last_block``.
+    """
+    response = datapi.fetch_prices([SolanaTokens.SOL, SolanaTokens.SPL_TOKEN, SolanaTokens.USDC])
+
+    # SOL trades all the time, so its block tells whether the feed still moves.
+    # shortcut: no other block is checked, do so before you quote a token that trades rarely
+    sol = response.get(SolanaTokens.SOL)
+    if sol is None:
         raise RuntimeError("SOL price not found in DatAPI response")
-    sol_price = round(sol_data.usd_price * PRICE_SCALE)
+    if sol.block_id <= last_block:
+        raise RuntimeError(f"the feed has not moved since block {last_block}")
 
-    spl_data = response.get(SolanaTokens.SPL_TOKEN)
-    if spl_data is None:
-        raise RuntimeError("MCT price not found in DatAPI response")
-    spl_price = round(spl_data.usd_price * PRICE_SCALE)
+    # DatAPI gives dollars and we quote in USDC, which is not always worth a dollar.
+    usdc = response.get(SolanaTokens.USDC)
+    if usdc is None or usdc.usd_price <= 0:
+        raise RuntimeError("USDC price not found in DatAPI response")
+    prices = {
+        mint: round(data.usd_price / usdc.usd_price * PRICE_SCALE)
+        for mint, data in response.items()
+    }
+    return sol.block_id, {mint: price for mint, price in prices.items() if price > 0}
 
-    return sol_price, spl_price
+
+def price_problem(price: Optional[int], last: Optional[int]) -> Optional[str]:
+    """Why the pair must not be quoted at this price, or ``None`` if it can be."""
+    if price is None:
+        return "no price"
+    if last is not None and abs(price - last) * 100 > last * MAX_PRICE_JUMP_PERCENT:
+        return (
+            f"price jumped from ${price_to_display(last)} to ${price_to_display(price)}, "
+            "restart to accept it"
+        )
+    return None
 
 
 def price_to_display(price: int) -> str:
@@ -549,112 +576,73 @@ async def run_quote_stream(
     maker_id: str,
     maker_address: str,
     datapi: DatapiClient,
-    sol_price: int,
-    spl_token_price: int,
+    first_prices: Tuple[int, Prices],
     live_books: LiveBooks,
 ) -> None:
     """Run the quote streaming loop. Mirrors Rust ``run_quote_stream``."""
     quote_counter = 0
-    price_refresh_counter = 0
-    price_refresh_interval = 5
-    spl_pair = spl_token_usdc_pair()
+    pairs = [TokenPairHelper.sol_usdc(), spl_token_usdc_pair()]
+    last_block, last_prices = first_prices
 
     while True:
-        if price_refresh_counter >= price_refresh_interval:
-            try:
-                new_sol, new_spl = await asyncio.to_thread(fetch_token_prices, datapi)
-            except Exception as exc:  # noqa: BLE001
-                # Stale prices are worse than no quotes: retry until a fetch succeeds.
-                logger.warning("Failed to refresh prices from DatAPI: %s. Not quoting", exc)
-                await asyncio.sleep(10.0)
-                await drain_quote_updates(stream)
-                continue
-            if new_sol != sol_price:
-                logger.info(
-                    "Updated SOL price: $%s -> $%s",
-                    price_to_display(sol_price),
-                    price_to_display(new_sol),
-                )
-            if new_spl != spl_token_price:
-                logger.info(
-                    "Updated MCT price: $%s -> $%s",
-                    price_to_display(spl_token_price),
-                    price_to_display(new_spl),
-                )
-            sol_price, spl_token_price = new_sol, new_spl
-            price_refresh_counter = 0
-
-        # --- Quote 1: SOL/USDC ---
-        builder = (
-            MarketMakerQuoteBuilder()
-            .maker_id(maker_id)
-            .sol_usdc_pair()
-            .sequence_number(next_sequence)
-            .expiry_time_secs(QUOTE_EXPIRY_SECS)
-            .maker_address(maker_address)
-            .lot_size_base(10 ** 3)
-        )
-        builder, sol_bids, sol_asks = _build_volume_tiers(builder, sol_price)
-
-        try:
-            sol_quote = builder.build()
-            live_books[(SolanaTokens.SOL, SolanaTokens.USDC)] = LiveBook(
-                SOL_DECIMALS, sol_bids, sol_asks, sent_at=time.time(), signed={}
-            )
-            await stream.send(sol_quote)
-            logger.info(
-                "SOL/USDC  Quote #%d sent (seq: %d) - %d levels, $%s-$%s",
-                quote_counter + 1,
-                next_sequence,
-                len(sol_bids),
-                price_to_display(min(p for p, _ in sol_bids)),
-                price_to_display(max(p for p, _ in sol_asks)),
-            )
-            next_sequence += 1
-            quote_counter += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Failed to send SOL/USDC quote: %s", exc)
-            break
-
-        await drain_quote_updates(stream)
-        await asyncio.sleep(0.1)
-
-        # --- Quote 2: SPL Token / USDC ---
-        builder = (
-            MarketMakerQuoteBuilder()
-            .maker_id(maker_id)
-            .token_pair(spl_pair)
-            .sequence_number(next_sequence)
-            .expiry_time_secs(QUOTE_EXPIRY_SECS)
-            .maker_address(maker_address)
-            .lot_size_base(10 ** max(0, SPL_TOKEN_DECIMALS - PRICE_DECIMALS))
-        )
-        builder, spl_bids, spl_asks = _build_volume_tiers(builder, spl_token_price)
-
-        try:
-            spl_quote = builder.build()
-            live_books[(SolanaTokens.SPL_TOKEN, SolanaTokens.USDC)] = LiveBook(
-                SPL_TOKEN_DECIMALS, spl_bids, spl_asks, sent_at=time.time(), signed={}
-            )
-            await stream.send(spl_quote)
-            logger.info(
-                "MCT/USDC  Quote #%d sent (seq: %d) - %d levels, $%s-$%s",
-                quote_counter + 1,
-                next_sequence,
-                len(spl_bids),
-                price_to_display(min(p for p, _ in spl_bids)),
-                price_to_display(max(p for p, _ in spl_asks)),
-            )
-            next_sequence += 1
-            quote_counter += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Failed to send MCT/USDC quote: %s", exc)
-            break
-
-        await drain_quote_updates(stream)
-        price_refresh_counter += 1
+        # Also before the first quote: DatAPI needs some seconds to move on from the first prices.
         await asyncio.sleep(10.0)
         await drain_quote_updates(stream)
+
+        # Every quote carries a new price from DatAPI.
+        try:
+            last_block, prices = await asyncio.to_thread(fetch_token_prices, datapi, last_block)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No new prices from DatAPI: %s", exc)
+            prices = {}
+
+        for pair in pairs:
+            base, quote_token = pair.base_token, pair.quote_token
+            name = f"{base.symbol}/{quote_token.symbol}"
+            key = (base.address, quote_token.address)
+            price = prices.get(base.address)
+            problem = price_problem(price, last_prices.get(base.address))
+            if problem is not None:
+                # Our last quote may be wrong by now, so stop signing on it too.
+                logger.warning("%s  not quoted: %s", name, problem)
+                live_books.pop(key, None)
+                continue
+            last_prices = {**last_prices, base.address: price}
+
+            builder = (
+                MarketMakerQuoteBuilder()
+                .maker_id(maker_id)
+                .token_pair(pair)
+                .sequence_number(next_sequence)
+                .expiry_time_secs(QUOTE_EXPIRY_SECS)
+                .maker_address(maker_address)
+                .lot_size_base(10 ** max(0, base.decimals - quote_token.decimals))
+            )
+            builder, bids, asks = _build_volume_tiers(builder, price)
+
+            try:
+                quote = builder.build()
+                live_books[key] = LiveBook(
+                    base.decimals, bids, asks, sent_at=time.time(), signed={}
+                )
+                await stream.send(quote)
+                logger.info(
+                    "%s  Quote #%d sent (seq: %d) - %d levels, $%s-$%s",
+                    name,
+                    quote_counter + 1,
+                    next_sequence,
+                    len(bids),
+                    price_to_display(min(p for p, _ in bids)),
+                    price_to_display(max(p for p, _ in asks)),
+                )
+                next_sequence += 1
+                quote_counter += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Failed to send %s quote: %s", name, exc)
+                return
+
+            await drain_quote_updates(stream)
+            await asyncio.sleep(0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -679,12 +667,10 @@ async def main() -> int:
     datapi = DatapiClient(datapi_url)
 
     try:
-        sol_price, spl_price = await asyncio.to_thread(fetch_token_prices, datapi)
+        first_prices = await asyncio.to_thread(fetch_token_prices, datapi, 0)
     except Exception as exc:  # noqa: BLE001
         logger.error("Failed to fetch prices from DatAPI: %s", exc)
         return 1
-    logger.info("SOL price: $%s", price_to_display(sol_price))
-    logger.info("MCT price: $%s", price_to_display(spl_price))
 
     config = ClientConfig(endpoint=endpoint).with_auth_token(auth_token)
 
@@ -721,7 +707,7 @@ async def main() -> int:
         asyncio.create_task(
             run_quote_stream(
                 stream, next_sequence, maker_id, str(keypair.pubkey()),
-                datapi, sol_price, spl_price, live_books,
+                datapi, first_prices, live_books,
             )
         ),
         asyncio.create_task(
