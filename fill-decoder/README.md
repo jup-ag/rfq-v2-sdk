@@ -2,7 +2,9 @@
 
 Decoder and analysis utilities for RFQ v2 `fill_exact_in` transactions on Solana.
 
-Each decoded instruction exposes a `fill_mints` field with the resolved input, output, base, and quote mints, plus labels on all 11 `fill_exact_in` accounts — works for both direct fills and embedded fills inside any Jupiter route variant, including multi-step routes where the RFQ is one leg among many. Mints sitting in address-table lookups appear as `LookupReadonly[N]` placeholders unless an RPC URL is provided to fetch the lookup tables.
+Each decoded instruction exposes a `fill_mints` field with the resolved input, output, base, and quote mints, plus labels on all 11 `fill_exact_in` accounts — works for both direct fills and fills inside every Jupiter route instruction except the two `..._with_attestation` ones, including multi-step routes where the RFQ is one leg among many. Mints sitting in address-table lookups appear as `LookupReadonly[N]` placeholders unless an RPC URL is provided to fetch the lookup tables.
+
+A route is only decoded when the decoder knows the type of every step in it. The types come from Jupiter's published interface, a copy of which is in [`idls/aggregator.json`](idls/aggregator.json). When Jupiter adds new ones, update that file with `anchor idl fetch JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4` and add them to `enum Swap` and `enum CandidateSwap` in [`src/aggregator.rs`](src/aggregator.rs) in the same order.
 
 ## Building the CLI
 
