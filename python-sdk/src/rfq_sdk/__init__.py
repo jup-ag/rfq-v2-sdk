@@ -15,7 +15,7 @@ Each submodule defines its own ``__all__``; the names below are the
 convenience re-exports available directly on ``rfq_sdk``.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # --- Submodules (re-exported as `rfq_sdk.<name>`) -------------------------
 
@@ -52,7 +52,6 @@ from .types import (
     MarketMakerSwap,
     Orderbook,
     PriceLevel,
-    QuoteHelper,
     QuoteResponse,
     QuoteUpdate,
     SequenceNumberRequest,

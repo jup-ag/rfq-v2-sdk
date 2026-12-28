@@ -35,29 +35,9 @@ class MarketMakerQuoteBuilder:
         self._bid_levels: List[PriceLevel] = []
         self._ask_levels: List[PriceLevel] = []
         self._quote_expiry_time: int = DEFAULT_QUOTE_EXPIRY_SECS
-        self._timestamp: Optional[int] = None
         self._sequence_number: Optional[int] = None
         self._maker_address: Optional[str] = None
         self._lot_size_base: Optional[int] = None
-
-    # ------------------------------------------------------------------ #
-    # Constructors
-    # ------------------------------------------------------------------ #
-    @classmethod
-    def from_quote(cls, quote: MarketMakerQuote) -> "MarketMakerQuoteBuilder":
-        """Create a builder seeded with values from an existing quote."""
-        b = cls()
-        b._maker_id = quote.maker_id
-        b._cluster = quote.cluster
-        b._token_pair = quote.token_pair
-        b._bid_levels = list(quote.bid_levels)
-        b._ask_levels = list(quote.ask_levels)
-        b._quote_expiry_time = quote.quote_expiry_time
-        b._timestamp = quote.timestamp
-        b._sequence_number = quote.sequence_number
-        b._maker_address = quote.maker_address
-        b._lot_size_base = quote.lot_size_base
-        return b
 
     # ------------------------------------------------------------------ #
     # Setters
@@ -82,11 +62,6 @@ class MarketMakerQuoteBuilder:
         self._token_pair = TokenPairHelper.sol_usdc()
         return self
 
-    def eth_usdc_pair(self) -> "MarketMakerQuoteBuilder":
-        """Use the ETH/USDC token pair."""
-        self._token_pair = TokenPairHelper.eth_usdc()
-        return self
-
     def bid_level(self, volume: int, price: int) -> "MarketMakerQuoteBuilder":
         """Add a single bid level."""
         self._bid_levels.append(PriceLevel(volume=volume, price=price))
@@ -105,11 +80,6 @@ class MarketMakerQuoteBuilder:
     def maker_address(self, address: str) -> "MarketMakerQuoteBuilder":
         """Set the maker's Solana address."""
         self._maker_address = address
-        return self
-
-    def timestamp(self, timestamp_micros: int) -> "MarketMakerQuoteBuilder":
-        """Set a custom timestamp in microseconds."""
-        self._timestamp = timestamp_micros
         return self
 
     def sequence_number(self, seq: int) -> "MarketMakerQuoteBuilder":
@@ -151,14 +121,8 @@ class MarketMakerQuoteBuilder:
         if self._sequence_number is None:
             raise ValidationError("sequence_number is required")
 
-        timestamp = (
-            self._timestamp
-            if self._timestamp is not None
-            else int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-        )
-
         return MarketMakerQuote(
-            timestamp=timestamp,
+            timestamp=int(datetime.now(timezone.utc).timestamp() * 1_000_000),
             sequence_number=self._sequence_number,
             quote_expiry_time=self._quote_expiry_time,
             maker_id=self._maker_id,
