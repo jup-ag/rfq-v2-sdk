@@ -1,6 +1,6 @@
 [package]
 name = "market-maker-client-sdk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "SDK for connecting to the RFQ v2"
 authors = ["ioanSL"]
@@ -23,7 +23,7 @@ thiserror = "1.0"
 tracing = "0.1"
 
 [dev-dependencies]
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 solana-sdk = "2.1"
 base64 = "0.21"
 bincode = "1.3"

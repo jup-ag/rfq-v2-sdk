@@ -49,25 +49,6 @@ pub struct FillExactInInstruction {
     pub params: FillExactInParams,
 }
 
-/// Named account keys extracted from the instruction's account list.
-///
-/// Keys are stored as raw 32-byte arrays so callers can convert to whatever
-/// pubkey type they prefer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FillAccounts {
-    pub user: [u8; 32],
-    pub fill_authority: [u8; 32],
-    pub user_base_token_account: [u8; 32],
-    pub user_quote_token_account: [u8; 32],
-    pub maker_base_token_account: [u8; 32],
-    pub maker_quote_token_account: [u8; 32],
-    pub base_mint: [u8; 32],
-    pub quote_mint: [u8; 32],
-    pub base_token_program: [u8; 32],
-    pub quote_token_program: [u8; 32],
-    pub instructions_sysvar: [u8; 32],
-}
-
 /// Result of running the sweep simulation against decoded fill data.
 #[derive(Debug, Clone)]
 pub struct FillAnalysis {
@@ -108,24 +89,6 @@ impl FillAnalysis {
     }
 }
 
-impl std::fmt::Display for FillAnalysis {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "FillAnalysis {{ side: {}, in: {}, spent: {}, out: {}, vwap_ticks: {}, \
-             levels: {}, lots: {}, eff_price: {:.6} }}",
-            self.taker_side,
-            self.amount_in_atoms,
-            self.amount_spent_atoms,
-            self.amount_out_atoms,
-            self.vwap_ticks,
-            self.levels_consumed,
-            self.total_lots_filled,
-            self.effective_price(),
-        )
-    }
-}
-
 /// Mints involved in a fill, resolved from the transaction's account list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FillMints {
@@ -152,16 +115,5 @@ impl FillMints {
             base_mint,
             quote_mint,
         }
-    }
-
-}
-
-impl std::fmt::Display for FillMints {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "FillMints {{ input: {}, output: {}, base: {}, quote: {} }}",
-            self.input_mint, self.output_mint, self.base_mint, self.quote_mint,
-        )
     }
 }

@@ -33,13 +33,7 @@ impl MarketMakerClient {
         Ok(request)
     }
 
-    /// Connect to the RFQv2 service with default configuration
-    #[instrument(skip(endpoint))]
-    pub async fn connect<S: Into<String>>(endpoint: S) -> Result<Self> {
-        Self::connect_with_config(ClientConfig::new(endpoint.into())).await
-    }
-
-    /// Connect to the RFQv2 service with custom configuration
+    /// Connect to the RFQv2 service
     #[instrument(skip(config))]
     pub async fn connect_with_config(config: ClientConfig) -> Result<Self> {
         info!("Connecting to RFQv2 service at {}", config.endpoint);

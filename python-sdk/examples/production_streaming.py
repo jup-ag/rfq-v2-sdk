@@ -25,13 +25,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 sys.path.insert(0, _HERE)
 
-import base58  # noqa: E402  pylint: disable=wrong-import-position
+import base58  # noqa: E402
 import requests  # noqa: E402
-from solders.keypair import Keypair  # type: ignore[import]  noqa: E402
-from solders.message import to_bytes_versioned  # type: ignore[import]  noqa: E402
-from solders.transaction import VersionedTransaction  # type: ignore[import]  noqa: E402
+from solders.keypair import Keypair  # noqa: E402
+from solders.message import to_bytes_versioned  # noqa: E402
+from solders.transaction import VersionedTransaction  # noqa: E402
 
-from helpers.datapi import DatapiClient  # noqa: E402  pylint: disable=wrong-import-position
+from helpers.datapi import DatapiClient  # noqa: E402
 from rfq_sdk import (  # noqa: E402
     ClientConfig,
     MarketMakerClient,
@@ -76,7 +76,6 @@ class SolanaTokens:
 PRICE_DECIMALS = 6
 SOL_DECIMALS = 9
 SPL_TOKEN_DECIMALS = 6
-SPL_TOKEN_SCALE = 10 ** SPL_TOKEN_DECIMALS
 PRICE_SCALE = 10 ** PRICE_DECIMALS
 SOL_SCALE = 10 ** SOL_DECIMALS
 BASIS_POINTS_SCALE = 10_000
@@ -728,10 +727,7 @@ async def main() -> int:
     require_decoder(decoder_bin)
     require_rpc(rpc_url)
 
-    datapi_url = os.environ.get("DATAPI_URL", "https://datapi.jup.ag")
-    if not os.environ.get("DATAPI_URL"):
-        logger.warning("DATAPI_URL not set - using default %s", datapi_url)
-    datapi = DatapiClient(datapi_url)
+    datapi = DatapiClient(os.environ.get("DATAPI_URL", "https://datapi.jup.ag"))
 
     try:
         first_prices = await asyncio.to_thread(fetch_token_prices, datapi, 0)
