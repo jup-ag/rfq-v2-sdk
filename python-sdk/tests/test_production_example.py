@@ -356,7 +356,7 @@ def test_refuses_a_decoder_that_is_missing_or_does_not_know_its_version(tmp_path
     example.require_decoder(str(decoder))
 
 
-async def test_asks_the_decoder_and_refuses_when_it_fails(tmp_path, monkeypatch):
+async def test_asks_the_decoder_and_refuses_when_it_fails(tmp_path, monkeypatch, caplog):
     decoder = tmp_path / "decode-tx"
 
     async def run(script):
@@ -366,6 +366,8 @@ async def test_asks_the_decoder_and_refuses_when_it_fails(tmp_path, monkeypatch)
 
     answer = await run('printf \'["%s", "%s"]\' "$*" "$RPC_URL"')
     assert answer == [f"--base64 dHg= --check {MAKER} --json", "http://rpc"]
+    assert await run("echo 'warning: no lookup table' >&2; echo {}") == {}
+    assert "no lookup table" in caplog.text
     with pytest.raises(RuntimeError, match="exited 1"):
         await run("echo {}; exit 1")
     monkeypatch.setattr(example, "DECODE_TIMEOUT_SECS", 0.2)

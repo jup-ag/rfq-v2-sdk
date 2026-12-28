@@ -370,6 +370,8 @@ async def decode_transaction(unsigned_tx_base64: str, maker: str, decoder_bin: s
         raise
     if proc.returncode != 0:
         raise RuntimeError(f"decode-tx exited {proc.returncode}: {stderr.decode(errors='replace').strip()}")
+    if stderr:  # for example why it could not read a lookup table
+        logger.warning("decode-tx: %s", stderr.decode(errors="replace").strip())
     return json.loads(stdout)
 
 

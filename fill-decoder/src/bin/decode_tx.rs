@@ -1,7 +1,7 @@
 //! CLI tool for decoding RFQ v2 `fill_exact_in` transactions.
 
 use clap::Parser;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -98,6 +98,7 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
 
     let resp = client
         .post(rpc_url)
+        .timeout(Duration::from_secs(30))
         .json(&body)
         .send()
         .await
@@ -123,22 +124,30 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
     Ok(result.transaction.0)
 }
 
-/// How long a failed request for lookup tables is repeated; Jupiter wants a swap back within 10 s
-const RPC_RETRY_TIME: Duration = Duration::from_secs(4);
+/// How long a failed request for lookup tables is repeated; the Python example runs one
+/// `decode-tx` per swap and stops it after 5 s
+const RPC_RETRY_TIME: Duration = Duration::from_millis(4500);
+/// A request without an answer must leave time for another one
+const RPC_REQUEST_TIME: Duration = Duration::from_secs(2);
 
-/// Like `request_lookup_tables`, but repeat a failed request: the Python example runs one
-/// `decode-tx` per swap, and the RPC provider may refuse some requests of a burst.
+/// Like `request_lookup_tables`, but repeat a failed request: the RPC provider may refuse or
+/// ignore some requests of a burst.
 async fn fetch_lookup_tables(
     rpc_url: &str,
     addresses: &[String],
 ) -> Result<fill_decoder::LookupTableMap, String> {
-    let started = Instant::now();
-    let mut tables = request_lookup_tables(rpc_url, addresses).await;
-    while tables.is_err() && started.elapsed() < RPC_RETRY_TIME {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        tables = request_lookup_tables(rpc_url, addresses).await;
-    }
-    tables
+    let mut last_error = String::new();
+    let repeat = async {
+        loop {
+            match request_lookup_tables(rpc_url, addresses).await {
+                Ok(tables) => return tables,
+                Err(e) => last_error = e,
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let tables = tokio::time::timeout(RPC_RETRY_TIME, repeat).await;
+    tables.map_err(|_| last_error)
 }
 
 /// Fetch the address-lookup-table account data for each of the given addresses
@@ -163,6 +172,7 @@ async fn request_lookup_tables(
 
     let resp = client
         .post(rpc_url)
+        .timeout(RPC_REQUEST_TIME)
         .json(&body)
         .send()
         .await
@@ -391,23 +401,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeats_a_request_that_the_rpc_refuses() {
+    async fn repeats_a_request_that_the_rpc_refuses_or_does_not_answer() {
         use std::io::{Read, Write};
-        let rpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let rpc_url = format!("http://{}", rpc.local_addr().unwrap());
-        std::thread::spawn(move || {
-            let answers = [
-                ("429 Too Many Requests", ""),
-                ("200 OK", r#"{"result":{"value":[null]}}"#),
-            ];
-            for (status, body) in answers {
-                let (mut socket, _) = rpc.accept().unwrap();
-                let _ = socket.read(&mut [0; 4096]).unwrap();
-                let head = format!("connection: close\r\ncontent-length: {}", body.len());
-                write!(socket, "HTTP/1.1 {status}\r\n{head}\r\n\r\n{body}").unwrap();
-            }
-        });
-        let tables = fetch_lookup_tables(&rpc_url, &["x".to_string()]).await;
-        assert!(tables.unwrap().is_empty());
+        for refusal in [Some("429 Too Many Requests"), None] {
+            let rpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let rpc_url = format!("http://{}", rpc.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let mut open = Vec::new(); // without an answer, the connection stays open
+                let found = (Some("200 OK"), r#"{"result":{"value":[null]}}"#);
+                for (status, body) in [(refusal, ""), found] {
+                    let (mut socket, _) = rpc.accept().unwrap();
+                    let _ = socket.read(&mut [0; 4096]).unwrap();
+                    let head = format!("connection: close\r\ncontent-length: {}", body.len());
+                    if let Some(status) = status {
+                        write!(socket, "HTTP/1.1 {status}\r\n{head}\r\n\r\n{body}").unwrap();
+                    }
+                    open.push(socket);
+                }
+            });
+            let tables = fetch_lookup_tables(&rpc_url, &["x".to_string()]).await;
+            assert!(tables.unwrap().is_empty());
+        }
     }
 }

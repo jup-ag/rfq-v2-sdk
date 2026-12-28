@@ -55,6 +55,8 @@ What to know before you run them with real money:
 - When your price moves by nearly your spread or more, some prices of your previous quote no longer count:
   those at which a customer could buy from you and sell back to you at a profit.
 - The examples believe what your Solana RPC says about address lookup tables. Use a provider you trust.
+  It must answer within 2 seconds: a slower answer counts as none, and a swap that cannot be checked is
+  refused.
 - Keep the clock of your machine in sync. When it is more than 5 seconds behind, good swaps are refused.
   When it is ahead, the examples sign swaps that stay valid for longer.
 

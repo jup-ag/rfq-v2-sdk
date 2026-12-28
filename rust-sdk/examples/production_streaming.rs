@@ -398,6 +398,8 @@ fn check_fill_levels(
 
 /// How long a failed RPC request is repeated; Jupiter wants a swap back within 10 s
 const RPC_RETRY_TIME: Duration = Duration::from_secs(4);
+/// A request without an answer must leave time for another one
+const RPC_REQUEST_TIME: Duration = Duration::from_secs(2);
 
 /// Ask the RPC for these accounts; the answer has one entry for each address
 async fn get_accounts(
@@ -414,6 +416,7 @@ async fn get_accounts(
     // without_url: the RPC URL may carry an API key
     let resp: serde_json::Value = async {
         http.post(rpc_url)
+            .timeout(RPC_REQUEST_TIME)
             .json(&body)
             .send()
             .await?
@@ -442,7 +445,7 @@ async fn fetch_lookup_tables(
 ) -> Result<LookupTableMap, Box<dyn std::error::Error + Send + Sync>> {
     let started = Instant::now();
     let mut accounts = get_accounts(http, rpc_url, addresses).await;
-    // Every swap of a burst sends a request, and the RPC provider may refuse some of them
+    // Every swap of a burst sends a request, and the RPC provider may refuse or ignore some of them
     while accounts.is_err() && started.elapsed() < RPC_RETRY_TIME {
         sleep(Duration::from_secs(1)).await;
         accounts = get_accounts(http, rpc_url, addresses).await;
@@ -953,9 +956,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let datapi_url =
         std::env::var("DATAPI_URL").unwrap_or_else(|_| "https://datapi.jup.ag".to_string());
     let datapi_client = DatapiClient::new(&datapi_url)?;
-    let rpc_http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    let rpc_http = reqwest::Client::new();
     // Otherwise a wrong address would show up only with the first swap
     let usdc = get_accounts(&rpc_http, &rpc_url, &[SolanaTokens::USDC.to_string()])
         .await
@@ -1816,6 +1817,15 @@ mod tests {
         let mut answers = answers_to(Arc::new(Keypair::new()), updates).await;
         let pong = tokio::time::timeout(Duration::from_millis(500), answers.recv());
         assert!(pong.await.is_err(), "went on reading");
+    }
+
+    #[tokio::test]
+    async fn gives_up_a_request_without_an_answer_in_time_for_another_one() {
+        let rpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // never answers
+        let rpc_url = format!("http://{}", rpc.local_addr().unwrap());
+        let http = reqwest::Client::new();
+        let accounts = tokio::time::timeout(RPC_RETRY_TIME, get_accounts(&http, &rpc_url, &[]));
+        assert!(accounts.await.expect("still waiting").is_err());
     }
 
     #[tokio::test]
