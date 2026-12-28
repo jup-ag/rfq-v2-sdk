@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jupiter-rfq-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Python SDK for Jupiter RFQ market maker integration via gRPC streaming"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -34,9 +34,6 @@ dependencies = [
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
-    "black>=23.0.0",
-    "mypy>=1.0.0",
-    "pylint>=2.17.0",
     "requests>=2.28.0",
     "solders>=0.18.0",
     "base58>=2.1.1",
@@ -51,19 +48,6 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.black]
-line-length = 100
-target-version = ['py38', 'py39', 'py310', 'py311']
-
-[tool.pylint.messages_control]
-max-line-length = 100
-
-[tool.mypy]
-python_version = "3.8"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = false
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

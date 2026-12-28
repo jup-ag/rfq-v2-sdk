@@ -11,9 +11,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 import base58
-from solders.keypair import Keypair  # type: ignore[import]
-from solders.message import to_bytes_versioned  # type: ignore[import]
-from solders.transaction import VersionedTransaction  # type: ignore[import]
+from solders.keypair import Keypair
+from solders.message import to_bytes_versioned
+from solders.transaction import VersionedTransaction
 
 
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
