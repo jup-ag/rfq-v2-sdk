@@ -1,0 +1,27 @@
+//! An experimental client for the RFQ v2 market maker API.
+//!
+//! [`Client::connect`] opens a connection, and [`Draft::build`] makes a quote for its [`QuoteStream`]. The messages that
+//! come from the server are those of the crate `market_maker`, which is generated from `protos/market_maker.proto`. There
+//! every field is an `Option`, so look whether it is present.
+
+#![targets("x86_64-linux")]
+
+mod client;
+mod endpoint;
+mod quote;
+mod socket;
+
+pub use client::{Client, Config, Error, QuoteStream, SwapMessage, SwapStream};
+pub use quote::{BadDraft, Draft, Level, Pair, Quote, Token};
+pub use rattle_grpc::{Code, Status};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Now, as a quote's timestamp.
+#[partial]
+#[unconfined]
+pub fn now_micros() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is set before 1970");
+    u64::try_from(now.as_micros()).expect("the clock is set too late")
+}

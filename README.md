@@ -1,6 +1,7 @@
 # Jupiter RFQ v2 Market Maker SDK
 
-SDKs for Jupiter's RFQ v2 Market Maker service via gRPC streaming. Available in **Rust** and **Python**.
+SDKs for Jupiter's RFQ v2 Market Maker service via gRPC streaming. Available in **Rust** and **Python**, with an
+experiment in **Rattle**.
 
 ## Features
 
@@ -115,6 +116,13 @@ python examples/production_streaming.py
 
 **Requirements:** Python 3.8+ (the example needs 3.9+), grpcio, protobuf. The example also needs
 the `dev` extra (solders, base58, requests) and the `decode-tx` binary.
+
+---
+
+### Rattle SDK (experimental)
+
+A client in a research language that checks proofs about the code. **Do not use it for real trades.** See
+[`rattle-sdk/README.md`](rattle-sdk/README.md)
 
 ## Environment Variables
 

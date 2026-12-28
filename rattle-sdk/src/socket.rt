@@ -1,0 +1,80 @@
+//! TCP and time from the runtime, for the libraries that leave both to their user.
+
+use async_kit::threads::Threads;
+use rattle_async::Handle;
+use rattle_async::net::TcpStream;
+use rattle_service::Clock;
+use rattle_transport::Transport;
+use std::future::Future;
+use std::io;
+use std::net::Shutdown;
+use std::string::String;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+#[derive(Clone, Drop)]
+pub(crate) struct Sleeper(pub(crate) Handle);
+
+impl Clock for Sleeper {
+    /// Nothing is claimed of how long it took.
+    ghost slept = { λ _ _. ⊤ };
+
+    #[partial]
+    #[unconfined]
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Drop + Send {
+        self.0.sleep(duration)
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Socket(TcpStream);
+
+impl Transport for Socket {
+    #[partial]
+    #[unconfined]
+    fn poll_read(
+        &mut self,
+        context: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0.poll_read(context, buffer)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_write(context, bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_flush(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_close(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.0.shutdown(Shutdown::Write))
+    }
+}
+
+/// Connects to `HOST:PORT`.
+// shortcut: it tries one address after the other, so one that never answers uses up the caller's timeout. Try them side by
+// side once a server has such an address.
+#[partial]
+#[unconfined]
+pub(crate) async fn dial(handle: &Handle, name: String) -> io::Result<Socket> {
+    let mut failure = io::Error::from(io::ErrorKind::NotFound);
+    for address in Threads::new(1).look_up(name).await? {
+        match handle.connect(address).await {
+            Ok(stream) => {
+                // Frames are small, and Linux would hold some back until the server has confirmed the ones before.
+                stream.get().set_nodelay(true)?;
+                return Ok(Socket(stream));
+            }
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}

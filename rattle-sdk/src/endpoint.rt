@@ -1,0 +1,97 @@
+//! Where the server is.
+
+ghost { from text.TextBytes use bytes };
+
+#[derive(Clone, Copy)]
+pub(crate) struct Endpoint<'a> {
+    pub(crate) secure: bool,
+    /// The host as it was given, with its port if it had one.
+    pub(crate) authority: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+}
+
+/// Takes `https://HOST` and `http://HOST`, with a `:PORT` and a last `/` if they are there. An address in brackets, as
+/// IPv6 has them, isn't one.
+///
+/// Its contract says that only `http://` gives an endpoint that isn't `secure`.
+pub(crate) fn parse(text: &str) -> Option<Endpoint<'_>>
+    ensures {
+        (it : types.endpoint-Endpoint) → result ≡ Some it
+        → elim it.secure [ true ↦ take 8 text.now ≡ bytes "https://" | false ↦ take 7 text.now ≡ bytes "http://" ]
+    }
+{
+    let (secure, rest) = match text.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix("http://")?),
+    };
+    let authority = rest.strip_suffix("/").unwrap_or(rest);
+    let (host, port) = match authority.rsplit_once(":") {
+        // `parse` takes a plus sign, but a server may not.
+        Some((_, port)) if port.starts_with("+") => return None,
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (authority, if secure { 443 } else { 80 }),
+    };
+    if !is_name(host) {
+        return None;
+    }
+    Some(Endpoint {
+        secure,
+        authority,
+        host,
+        port,
+    })
+}
+
+/// So that nothing else gets into a header or a DNS query.
+fn is_name(host: &str) -> bool {
+    for &byte in host.as_bytes() {
+        if !byte.is_ascii_alphanumeric() && byte != b'-' && byte != b'.' && byte != b'_' {
+            return false;
+        }
+    }
+    !host.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    fn is(text: &str, secure: bool, authority: &str, host: &str, port: u16) -> bool {
+        match parse(text) {
+            Some(it) => it.secure == secure
+                && it.authority == authority
+                && it.host == host
+                && it.port == port,
+            None => false,
+        }
+    }
+
+    #[test]
+    fn takes_a_host_with_and_without_a_port() {
+        assert!(is("https://rfq.example.com", true, "rfq.example.com", "rfq.example.com", 443));
+        assert!(is("https://rfq.example.com:8443/", true, "rfq.example.com:8443", "rfq.example.com", 8443));
+        assert!(is("http://127.0.0.1", false, "127.0.0.1", "127.0.0.1", 80));
+    }
+
+    #[test]
+    fn refuses_what_is_not_an_endpoint() {
+        for text in [
+            "",
+            "rfq.example.com",
+            "HTTPS://rfq.example.com",
+            "grpcs://rfq.example.com",
+            "https://",
+            "https://:443",
+            "https://rfq.example.com:",
+            "https://rfq.example.com:65536",
+            "https://rfq.example.com:+443",
+            "https://rfq.example.com/path",
+            "https://me@rfq.example.com",
+            "https://rfq.example.com\r\nx: y",
+            "https://[::1]:443",
+        ] {
+            assert!(parse(text).is_none());
+        }
+    }
+}

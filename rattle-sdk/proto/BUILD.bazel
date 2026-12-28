@@ -1,0 +1,17 @@
+load("@rattle_grpc//codegen:defs.bzl", "rattle_proto_library")
+
+# The generator takes only proto3. There, an `optional` field has the same bytes as a `required` one in proto2, but no
+# one checks that it is present: src/quote.rt and src/client.rt do. market_maker.proto2 is a link to ../protos.
+genrule(
+    name = "proto3",
+    srcs = ["market_maker.proto2"],
+    outs = ["market_maker.proto"],
+    cmd = """sed -e 's/^syntax = "proto2"/syntax = "proto3"/' -e 's/^\\( *\\)required /\\1optional /' $< > $@""",
+)
+
+rattle_proto_library(
+    name = "market_maker",
+    srcs = ["market_maker.proto"],
+    strip_import_prefix = "proto",
+    visibility = ["//visibility:public"],
+)
