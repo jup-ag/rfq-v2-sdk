@@ -79,11 +79,7 @@ class MarketMakerClient:
         endpoint: str,
         auth_token: Optional[str] = None,
     ) -> "MarketMakerClient":
-        """Connect to the RFQv2 service with default configuration.
-
-        Mirrors Rust's ``MarketMakerClient::connect``. ``auth_token`` is a
-        Python-only convenience — pass it here or via :class:`ClientConfig`.
-        """
+        """Connect to the RFQv2 service with default configuration."""
         config = ClientConfig(endpoint=endpoint, auth_token=auth_token)
         return await cls.connect_with_config(config)
 

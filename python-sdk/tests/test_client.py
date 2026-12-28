@@ -102,7 +102,8 @@ async def test_get_quotes_preserves_token_pair(mock_server):
     """Mirrors Rust ``test_get_quotes_preserves_token_pair``."""
     client = await MarketMakerClient.connect(mock_server)
     try:
-        pair = TokenPairHelper.eth_usdc()
+        pair = TokenPairHelper.sol_usdc()
+        pair.base_token.symbol = "ETH"
         resp = await client.get_quotes(pair, "test-token")
 
         # The mock echoes back the requested token pair

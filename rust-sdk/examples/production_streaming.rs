@@ -117,14 +117,6 @@ fn price_to_display(price: u64) -> String {
     format!("{}.{:06}", whole, fractional)
 }
 
-/// Helper to load environment variable with warning if not set
-fn load_env_or_default(key: &str, default: &str, warn_msg: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| {
-        warn!("{}", warn_msg);
-        default.to_string()
-    })
-}
-
 /// Read a required environment variable
 fn require_env(key: &str) -> Result<String, Box<dyn std::error::Error>> {
     std::env::var(key).map_err(|_| format!("{key} must be set").into())
@@ -430,7 +422,7 @@ async fn get_accounts(
             .await
     }
     .await
-    .map_err(|e: reqwest::Error| e.without_url())?;
+    .map_err(|e: reqwest::Error| format!("{:?}", e.without_url()))?;
 
     if let Some(err) = resp.get("error") {
         return Err(format!("RPC error: {err}").into());
@@ -936,9 +928,6 @@ async fn run_quote_stream(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize the default crypto provider for rustls (must match the SDK's)
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // Initialize structured logging
     tracing_subscriber::fmt()
         .with_max_level(Level::INFO)
@@ -955,11 +944,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = require_env("RFQ_ENDPOINT")?;
 
     // Initialize DatAPI client for price fetching
-    let datapi_url = load_env_or_default(
-        "DATAPI_URL",
-        "https://datapi.jup.ag",
-        "DATAPI_URL not set - using default https://datapi.jup.ag",
-    );
+    let datapi_url =
+        std::env::var("DATAPI_URL").unwrap_or_else(|_| "https://datapi.jup.ag".to_string());
     let datapi_client = DatapiClient::new(&datapi_url)?;
     let rpc_http = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))

@@ -95,7 +95,7 @@ cd rust-sdk
 cargo run --example production_streaming
 ```
 
-**Requirements:** Rust 1.70+, Tokio runtime
+**Requirements:** Rust 1.88+, Tokio runtime
 
 ---
 
@@ -104,7 +104,7 @@ cargo run --example production_streaming
 Python SDK with asyncio support. See [`python-sdk/README.md`](python-sdk/README.md)
 
 ```bash
-cargo install --path fill-decoder --features cli   # the example checks swaps with decode-tx
+cargo install --locked --path fill-decoder --features cli   # needs Rust 1.88+; the example checks swaps with decode-tx
 cd python-sdk
 pip install -e ".[dev]"
 python examples/production_streaming.py

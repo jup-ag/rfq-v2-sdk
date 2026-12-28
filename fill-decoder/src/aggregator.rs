@@ -39,12 +39,6 @@ struct RemainingAccountsInfo {
 }
 
 #[derive(Debug, Clone, BorshDeserialize)]
-enum JupSide {
-    Bid,
-    Ask,
-}
-
-#[derive(Debug, Clone, BorshDeserialize)]
 #[allow(dead_code)]
 enum CandidateSwap {
     HumidiFi {
@@ -52,7 +46,7 @@ enum CandidateSwap {
         is_base_to_quote: bool,
     },
     TesseraV {
-        side: JupSide,
+        side: Side,
     },
     HumidiFiV2 {
         swap_id: u64,
@@ -83,7 +77,7 @@ enum CandidateSwap {
     }, // 12
     RaydiumClmmV2, // 13
     TesseraVV2 {
-        side: JupSide,
+        side: Side,
     }, // 14
     HumidiFiRouter {
         claimed_ms: u64,
@@ -118,7 +112,7 @@ enum CandidateSwap {
         a_to_b: bool,
     }, // 21
     TesseraVV3 {
-        side: JupSide,
+        side: Side,
     }, // 22
     ScorchV2 {
         swap_id: u128,
@@ -135,7 +129,7 @@ enum CandidateSwap {
     }, // 24
     ZeroFiSwapV4, // 25
     Manifest {
-        side: JupSide,
+        side: Side,
     }, // 26
 }
 
@@ -197,15 +191,15 @@ enum Swap {
     Mercurial,                // 10
     Cykura,                   // 11
     Serum {
-        side: JupSide,
+        side: Side,
     }, // 12
     MarinadeDeposit,          // 13
     MarinadeUnstake,          // 14
     Aldrin {
-        side: JupSide,
+        side: Side,
     }, // 15
     AldrinV2 {
-        side: JupSide,
+        side: Side,
     }, // 16
     Whirlpool {
         a_to_b: bool,
@@ -223,15 +217,15 @@ enum Swap {
         x_to_y: bool,
     }, // 23
     Dradex {
-        side: JupSide,
+        side: Side,
     }, // 24
     LifinityV2,               // 25
     RaydiumClmm,              // 26
     Openbook {
-        side: JupSide,
+        side: Side,
     }, // 27
     Phoenix {
-        side: JupSide,
+        side: Side,
     }, // 28
     Symmetry {
         from_token_id: u64,
@@ -249,7 +243,7 @@ enum Swap {
     PerpsRemoveLiquidity,     // 37
     MeteoraDlmm,              // 38
     OpenBookV2 {
-        side: JupSide,
+        side: Side,
     }, // 39
     RaydiumClmmV2,            // 40
     StakeDexPrefundWithdrawStakeAndDepositStake {
@@ -302,7 +296,7 @@ enum Swap {
     SolayerDelegateNoInit,    // 62
     SolayerUndelegateNoInit,  // 63
     TokenMill {
-        side: JupSide,
+        side: Side,
     }, // 64
     DaosFunBuy,               // 65
     DaosFunSell,              // 66
@@ -334,7 +328,7 @@ enum Swap {
     BoopdotfunWrappedBuy,     // 83
     BoopdotfunWrappedSell,    // 84
     Plasma {
-        side: JupSide,
+        side: Side,
     }, // 85
     GoonFi {
         is_bid: bool,
@@ -346,7 +340,7 @@ enum Swap {
     }, // 87
     MeteoraDynamicBondingCurveSwapWithRemainingAccounts, // 88
     TesseraV {
-        side: JupSide,
+        side: Side,
     }, // 89
     PumpWrappedBuyV2,         // 90
     PumpWrappedSellV2,        // 91
@@ -377,12 +371,12 @@ enum Swap {
         swap_for_y: bool,
     }, // 106
     Futarchy {
-        side: JupSide,
+        side: Side,
     }, // 107
     MeteoraDammV2WithRemainingAccounts, // 108
     Obsidian,                 // 109
     WhaleStreet {
-        side: JupSide,
+        side: Side,
     }, // 110
     DynamicV1 {
         candidate_swaps: Vec<CandidateSwap>,
@@ -393,7 +387,7 @@ enum Swap {
     CarrotIssue,              // 114
     CarrotRedeem,             // 115
     Manifest {
-        side: JupSide,
+        side: Side,
     }, // 116
     BisonFi {
         a_to_b: bool,
@@ -406,7 +400,7 @@ enum Swap {
         is_mint: bool,
     }, // 119
     JupiterRfqV2 {
-        side: JupSide,
+        side: Side,
         fill_data: Vec<u8>,
     }, // 120
     GoonFiV2 {
@@ -421,10 +415,10 @@ enum Swap {
     }, // 123
     XOrca,                    // 124
     Quantum {
-        side: JupSide,
+        side: Side,
     }, // 125
     WhaleStreetV2 {
-        side: JupSide,
+        side: Side,
         auth_amount_in: u64,
         auth: u64,
     }, // 126
@@ -500,7 +494,7 @@ enum Swap {
         is_base_to_quote: bool,
     }, // 160
     Deriverse {
-        side: JupSide,
+        side: Side,
         instr_id: u32,
     }, // 161
     Hadron {
@@ -535,7 +529,7 @@ enum Swap {
     }, // 172
     SanctumPamm,              // 173
     Archer {
-        side: JupSide,
+        side: Side,
     }, // 174
     TrenchWrappedBuy,         // 175
     TrenchWrappedSell,        // 176
@@ -543,7 +537,7 @@ enum Swap {
         a_to_b: bool,
     }, // 177
     TesseraVV2 {
-        side: JupSide,
+        side: Side,
     }, // 178
     Stableswap,               // 179
     BinaryFiV2,               // 180
@@ -608,7 +602,7 @@ enum Swap {
         base_to_quote: bool,
     }, // 196
     QuantumV2 {
-        side: JupSide,
+        side: Side,
     }, // 197
     DrFraudsworthSolBuy,      // 198
     DrFraudsworthSolSell {
@@ -633,10 +627,10 @@ enum Swap {
         swap_id: u128,
     }, // 207
     TesseraVV3 {
-        side: JupSide,
+        side: Side,
     }, // 208
     QuantumV3 {
-        side: JupSide,
+        side: Side,
     }, // 209
     MeteoraDlmmPro {
         remaining_accounts_info: RemainingAccountsInfo,
@@ -715,37 +709,33 @@ impl From<RoutePlanStep> for RoutePlanStepV2 {
 
 /// route / exact_out_route (+ their `shared_accounts_*` forms).
 #[derive(BorshDeserialize)]
+#[allow(dead_code)]
 struct V1Args {
     route_plan: Vec<RoutePlanStep>,
     amount: u64,
-    #[allow(dead_code)]
     quoted_amount: u64,
-    #[allow(dead_code)]
     slippage_bps: u16,
     platform_fee_bps: u8,
 }
 
 /// `*_with_token_ledger`: the amount comes from the ledger, not the args.
 #[derive(BorshDeserialize)]
+#[allow(dead_code)]
 struct V1LedgerArgs {
     route_plan: Vec<RoutePlanStep>,
-    #[allow(dead_code)]
     quoted_amount: u64,
-    #[allow(dead_code)]
     slippage_bps: u16,
     platform_fee_bps: u8,
 }
 
 /// All four v2 variants: fixed prefix, `route_plan` last.
 #[derive(BorshDeserialize)]
+#[allow(dead_code)]
 struct V2Args {
     amount: u64,
-    #[allow(dead_code)]
     quoted_amount: u64,
-    #[allow(dead_code)]
     slippage_bps: u16,
     platform_fee_bps: u16,
-    #[allow(dead_code)]
     positive_slippage_bps: u16,
     route_plan: Vec<RoutePlanStepV2>,
 }
@@ -809,7 +799,7 @@ pub fn decode_jupiter_rfq_fill(data: &[u8]) -> Option<(FillExactInInstruction, F
         return None;
     };
     let in_amount = route_in.and_then(|amount| step_input(amount, steps));
-    try_decode_rfq_fill(side, fill_data, in_amount)
+    try_decode_rfq_fill(*side, fill_data, in_amount)
 }
 
 /// What the last of these steps takes in, if it spends the first token. The chain gives every
@@ -831,17 +821,6 @@ fn step_input(route_in: u64, steps: &[RoutePlanStepV2]) -> Option<u64> {
     }
 }
 
-pub fn extract_platform_fee_bps(data: &[u8]) -> Option<u16> {
-    let (shape, args) = split_route_args(data)?;
-    Some(if shape.v2 {
-        deser::<V2Args>(args)?.platform_fee_bps
-    } else if shape.ledger {
-        deser::<V1LedgerArgs>(args)?.platform_fee_bps as u16
-    } else {
-        deser::<V1Args>(args)?.platform_fee_bps as u16
-    })
-}
-
 /// The steps of a route, and its input if the instruction tells it.
 fn parse_route(data: &[u8]) -> Option<(Vec<RoutePlanStepV2>, Option<u64>)> {
     let (shape, args) = split_route_args(data)?;
@@ -861,15 +840,8 @@ fn parse_route(data: &[u8]) -> Option<(Vec<RoutePlanStepV2>, Option<u64>)> {
     Some((plan, amount.filter(|_| known)))
 }
 
-fn to_rfq_side(side: &JupSide) -> Side {
-    match side {
-        JupSide::Bid => Side::Bid,
-        JupSide::Ask => Side::Ask,
-    }
-}
-
 fn try_decode_rfq_fill(
-    jup_side: &JupSide,
+    taker_side: Side,
     fill_data: &[u8],
     in_amount: Option<u64>,
 ) -> Option<(FillExactInInstruction, FillAnalysis)> {
@@ -878,7 +850,7 @@ fn try_decode_rfq_fill(
     // example when it is not the first leg. The sweep returns zeros then, but the params are
     // still surfaced.
     let ix = FillExactInInstruction {
-        taker_side: to_rfq_side(jup_side),
+        taker_side,
         amount_in_atoms: in_amount.unwrap_or(0),
         params,
     };
