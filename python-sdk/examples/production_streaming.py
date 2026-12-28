@@ -5,7 +5,7 @@ Mirrors ``rust-sdk/examples/production_streaming.rs``:
 * Uses integer arithmetic for precise financial calculations.
 * Streams orderbooks for SOL/USDC and a custom MCT/USDC SPL token pair.
 * Demonstrates swap streaming with transaction signing via solders.
-* Signs a swap only after the ``decode-tx`` CLI (``cargo install --path
+* Signs a swap only after the ``decode-tx`` CLI (``cargo install --locked --path
   fill-decoder --features cli``) confirms it is a single fill against our live
   quotes; needs ``SOLANA_RPC_URL`` (and optionally ``FILL_DECODER_BIN``).
 """
@@ -25,13 +25,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 sys.path.insert(0, _HERE)
 
-import base58  # noqa: E402  pylint: disable=wrong-import-position
+import base58  # noqa: E402
 import requests  # noqa: E402
-from solders.keypair import Keypair  # type: ignore[import]  noqa: E402
-from solders.message import to_bytes_versioned  # type: ignore[import]  noqa: E402
-from solders.transaction import VersionedTransaction  # type: ignore[import]  noqa: E402
+from solders.keypair import Keypair  # noqa: E402
+from solders.message import to_bytes_versioned  # noqa: E402
+from solders.transaction import VersionedTransaction  # noqa: E402
 
-from helpers.datapi import DatapiClient  # noqa: E402  pylint: disable=wrong-import-position
+from helpers.datapi import DatapiClient  # noqa: E402
 from rfq_sdk import (  # noqa: E402
     ClientConfig,
     MarketMakerClient,
@@ -76,7 +76,6 @@ class SolanaTokens:
 PRICE_DECIMALS = 6
 SOL_DECIMALS = 9
 SPL_TOKEN_DECIMALS = 6
-SPL_TOKEN_SCALE = 10 ** SPL_TOKEN_DECIMALS
 PRICE_SCALE = 10 ** PRICE_DECIMALS
 SOL_SCALE = 10 ** SOL_DECIMALS
 BASIS_POINTS_SCALE = 10_000
@@ -334,7 +333,7 @@ def require_decoder(decoder_bin: str) -> None:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(
-            f"error: decode-tx is missing or too old ({exc}); run `cargo install --path "
+            f"error: decode-tx is missing or too old ({exc}); run `cargo install --locked --path "
             "fill-decoder --features cli` again or set FILL_DECODER_BIN"
         ) from exc
 
@@ -728,10 +727,7 @@ async def main() -> int:
     require_decoder(decoder_bin)
     require_rpc(rpc_url)
 
-    datapi_url = os.environ.get("DATAPI_URL", "https://datapi.jup.ag")
-    if not os.environ.get("DATAPI_URL"):
-        logger.warning("DATAPI_URL not set - using default %s", datapi_url)
-    datapi = DatapiClient(datapi_url)
+    datapi = DatapiClient(os.environ.get("DATAPI_URL", "https://datapi.jup.ag"))
 
     try:
         first_prices = await asyncio.to_thread(fetch_token_prices, datapi, 0)

@@ -11,8 +11,8 @@ the SDK.
 Generation strategy:
 
 * Editable installs (``pip install -e .``) and any build that can see the
-  sibling ``../protos/`` directory: the :class:`BuildPy` / :class:`Develop`
-  commands run :func:`generate_protos.generate` automatically.
+  sibling ``../protos/`` directory: the :class:`BuildPy` command runs
+  :func:`generate_protos.generate` automatically.
 * Isolated PEP 517 builds (``pip install .`` from a fresh checkout): the
   parent ``../protos/`` directory is **not** copied into the build sandbox,
   so we skip generation and rely on the user running
@@ -29,7 +29,6 @@ from pathlib import Path
 import setuptools
 from setuptools import setup
 from setuptools.command.build_py import build_py
-from setuptools.command.develop import develop
 
 # PEP 621 metadata (``[project]`` in pyproject.toml) needs setuptools >= 61.
 # Older versions silently build a nameless, package-less 0.0.0 distribution
@@ -68,7 +67,7 @@ def _try_generate_protos() -> None:
 
     sys.path.insert(0, str(here / "scripts"))
     try:
-        from generate_protos import generate  # type: ignore[import-not-found]
+        from generate_protos import generate
 
         generate(here)
     finally:
@@ -84,12 +83,4 @@ class BuildPy(build_py):
         super().run()
 
 
-class Develop(develop):
-    """``develop`` (editable install) — also generate protos in-place."""
-
-    def run(self):
-        _try_generate_protos()
-        super().run()
-
-
-setup(cmdclass={"build_py": BuildPy, "develop": Develop})
+setup(cmdclass={"build_py": BuildPy})

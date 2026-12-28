@@ -39,7 +39,7 @@ it exits. It does not reconnect by itself: read "Running all day" there before y
 
 ## Requirements
 
-- Rust 1.70 or later
+- Rust 1.88 or later
 - Tokio runtime for async operations
 
 ## License
