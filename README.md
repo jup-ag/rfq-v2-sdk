@@ -63,7 +63,8 @@ What to know before you run them with real money:
 Both examples ask DatAPI for new prices before every quote and convert them from dollars to USDC.
 They neither quote nor sign for a pair that has no good price at that moment: the request fails, the
 feed stands still, the token has no price, or its price is more than 10 % away from the last good one.
-After a real move of that size, restart the example to accept the new price.
+After a real move of that size, restart the example to accept the new price. A token below about $0.00034
+is not quoted either: prices are whole millionths of a USDC, which leaves no room for a spread.
 
 The examples check that the block number of the SOL price grows from request to request, not how old a
 price is. The price of another token comes from its last trade, which can be up to 7 days ago: check its

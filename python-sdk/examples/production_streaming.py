@@ -684,6 +684,10 @@ async def run_quote_stream(
                 .lot_size_base(10 ** max(0, base.decimals - quote_token.decimals))
             )
             builder, bids, asks = _build_volume_tiers(builder, price)
+            if not bids:
+                logger.warning("%s  not quoted: the price is too low for a spread", name)
+                live_books.pop(key, None)
+                continue
 
             try:
                 quote = builder.build()

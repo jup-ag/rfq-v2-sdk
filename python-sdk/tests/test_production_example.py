@@ -460,12 +460,14 @@ def test_a_missing_price_or_a_jump_is_not_quoted():
 async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monkeypatch):
     # The answer of the price service, and which pairs are quoted with or without a quote before
     rounds = [
-        ((2, {SOL: 100.0, MCT: 0.2}), {"SOL": False, "MCT": False}),
-        ((3, {SOL: 100.0}), {"SOL": True}),
-        ((4, {SOL: 101.0, MCT: 0.2}), {"SOL": True, "MCT": False}),
-        ((5, {SOL: 150.0, MCT: 0.2}), {"MCT": True}),  # SOL jumped
-        ((5, {SOL: 100.0, MCT: 0.2}), {}),  # the feed stands still
-        ((6, {SOL: 102.0, MCT: 0.2}), {"SOL": False, "MCT": False}),
+        ((2, {SOL: 0.00035, MCT: 0.2}), {"SOL": False, "MCT": False}),
+        ((3, {SOL: 0.00035}), {"SOL": True}),
+        ((4, {SOL: 0.00036, MCT: 0.2}), {"SOL": True, "MCT": False}),
+        ((5, {SOL: 0.00050, MCT: 0.2}), {"MCT": True}),  # SOL jumped
+        ((5, {SOL: 0.00035, MCT: 0.2}), {}),  # the feed stands still
+        ((6, {SOL: 0.00035, MCT: 0.2}), {"SOL": False, "MCT": False}),
+        ((7, {SOL: 0.00033, MCT: 0.2}), {"MCT": True}),  # SOL is too cheap for a spread
+        ((8, {SOL: 0.00035, MCT: 0.2}), {"SOL": False, "MCT": True}),
     ]
     symbols = {SOL: "SOL", MCT: "MCT"}
     stream, live_books, seen, numbers = AsyncMock(), {}, [], []
@@ -500,7 +502,7 @@ async def test_each_round_quotes_and_keeps_only_the_pairs_with_a_good_price(monk
             stream, 1, "maker", MAKER, _datapi(*answers), (1, {}), live_books
         )
     assert seen == [{}] + [kept for _, kept in rounds]
-    assert numbers == list(range(1, 9))
+    assert numbers == list(range(1, 12))
 
 
 async def test_stops_when_the_server_no_longer_answers_our_quotes(monkeypatch):

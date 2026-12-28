@@ -857,6 +857,12 @@ async fn run_quote_stream(
                 .maker_address(maker_address.to_string())
                 .lot_size_base(10u64.pow(base.decimals.saturating_sub(quote.decimals)));
             let (quote_builder, min_bid, max_ask) = build_volume_tiers(quote_builder, price);
+            if max_ask == 0 {
+                // No level is left
+                warn!("{}  not quoted: the price is too low for a spread", name);
+                lock_books(live_books).retain(|b| b.base_mint != base.address);
+                continue;
+            }
 
             let quote = quote_builder.build()?;
             let book = LiveBook::from_quote(&quote);
@@ -1699,10 +1705,11 @@ mod tests {
         let (sol, mct) = (SolanaTokens::SOL, SolanaTokens::SPL_TOKEN);
         // Block, SOL price and MCT price of each answer, and the pairs to quote then
         let rounds = [
-            (2, 109.0, 0.2, vec![sol, mct]),
-            (2, 109.0, 0.2, vec![]), // the same answer again
-            (3, 118.0, 0.0, vec![sol]),
-            (4, 140.0, 0.2, vec![mct]),
+            (2, 0.00035, 0.2, vec![sol, mct]),
+            (3, 0.00033, 0.2, vec![mct]), // SOL is too cheap for a spread
+            (3, 0.00033, 0.2, vec![]),    // the same answer again
+            (4, 0.00036, 0.0, vec![sol]),
+            (5, 0.00050, 0.2, vec![mct]),
         ];
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let datapi = format!("http://{}", listener.local_addr().unwrap());
@@ -1710,7 +1717,7 @@ mod tests {
         let (mut client, _, mut quotes) = connect(vec![]).await;
         let stream = client.start_streaming().await.unwrap();
         let books = LiveBooks::default();
-        let first = [(sol, 100_000_000), (mct, 200_000)].map(|(mint, price)| (mint.into(), price));
+        let first = [(sol, 350), (mct, 200_000)].map(|(mint, price)| (mint.into(), price));
         let bot = run_quote_stream(stream, 1, "", "", &datapi, &books, (1, first.into()));
 
         let service = async {
@@ -1743,7 +1750,7 @@ mod tests {
                 assert_eq!(live, quoted);
                 assert!(lock_books(&books).iter().all(|b| b.sent_at <= now_secs()));
             }
-            assert_eq!(sequence_numbers, [1, 2, 3, 4]);
+            assert_eq!(sequence_numbers, [1, 2, 3, 4, 5]);
         };
         tokio::select! {
             end = bot => panic!("{end:?}"),
