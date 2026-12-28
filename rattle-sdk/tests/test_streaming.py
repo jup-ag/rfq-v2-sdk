@@ -1,4 +1,4 @@
-"""Runs the streaming example against a mock server. See "Tests" in ../README.md.
+"""Runs the streaming example and senders.rt against a mock server. See "Tests" in ../README.md.
 
 The server reads with the proto2 stubs of the Python SDK, which refuse a message that lacks a required field.
 """
@@ -19,8 +19,9 @@ from rfq_sdk.protos import market_maker_pb2_grpc as rpc
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = Path(os.environ.get("STREAMING", ROOT / "bazel-bin/examples/streaming/streaming"))
+SENDERS = Path(os.environ.get("SENDERS", ROOT / "bazel-bin/tests/senders"))
 TOKEN = "test-token-that-must-not-be-printed"
-# HTTP/2 lets each side send 64 KiB, and then only what the other side makes room for. With this name, three quotes are
+# HTTP/2 lets each side send 64 KiB, and then only what the other side makes room for. With this name, one quote is
 # more than that, and so is the server's first answer, which repeats it.
 MAKER = "maker" * 20_000
 BID, ASK, VOLUME = 150_000_000, 151_000_000, 2_000_000_000
@@ -30,11 +31,12 @@ LAST = 41
 class Server(rpc.MarketMakerIngestionServiceServicer):
     """Plays one session: answers three quotes, offers a swap, pings, and ends the quote stream when it is `done`."""
 
-    def __init__(self, last=LAST, knows_maker=True, answers_swaps=True, refuses=None):
+    def __init__(self, last=LAST, knows_maker=True, answers_swaps=True, refuses=None, reads_after=0):
         self.last = last
         self.knows_maker = knows_maker
         self.answers_swaps = answers_swaps
         self.refuses = refuses
+        self.reads_after = reads_after
         self.quotes = []
         self.swap_messages = queue.Queue()
         self.requests = []
@@ -60,6 +62,7 @@ class Server(rpc.MarketMakerIngestionServiceServicer):
 
     def StreamQuotes(self, quotes, context):
         self.check("StreamQuotes", context)
+        time.sleep(self.reads_after)
         for quote in quotes:
             self.quotes.append(quote)
             yield pb.QuoteUpdate(update_type=pb.UPDATE_TYPE_NEW)
@@ -87,7 +90,8 @@ def serve():
     servers = []
 
     def start(service, credentials=None):
-        server = grpc.server(futures.ThreadPoolExecutor(8))
+        # By default it makes more room by itself, and then nobody has to wait for it to read.
+        server = grpc.server(futures.ThreadPoolExecutor(8), options=[("grpc.http2.bdp_probe", 0)])
         rpc.add_MarketMakerIngestionServiceServicer_to_server(service, server)
         address = "127.0.0.1:0"
         port = server.add_secure_port(address, credentials) if credentials else server.add_insecure_port(address)
@@ -243,6 +247,32 @@ def test_stops_after_the_last_sequence_number(serve):
     output = finish(start_example(f"http://127.0.0.1:{serve(server)}"))
     assert "no sequence number left" in output
     assert [quote.sequence_number for quote in server.quotes] == [2**64 - 1]
+
+
+def cpu_seconds(process: subprocess.Popen) -> float:
+    """The CPU time that a process has used so far."""
+    user, system = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]
+    return (int(user) + int(system)) / os.sysconf("SC_CLK_TCK")
+
+
+def test_rests_while_it_waits(serve):
+    server = Server()
+    example = start_example(f"http://127.0.0.1:{serve(server)}")
+    wait_for(lambda: len(server.quotes) == 3)
+    before = cpu_seconds(example)
+    time.sleep(2)
+    used = cpu_seconds(example) - before
+    server.done.set()
+    finish(example)
+    assert used < 0.5, "it keeps a CPU core busy"
+
+
+def test_two_tasks_can_send_on_one_stream(serve):
+    """The server has no room for their quotes at first, so both wait. Neither may be left behind."""
+    server = Server(reads_after=1)
+    environment = {"RFQ_ENDPOINT": f"http://127.0.0.1:{serve(server)}", "MM_AUTH_TOKEN": TOKEN, "MM_MAKER_ID": MAKER}
+    subprocess.run([SENDERS], env=environment, timeout=20, check=True)
+    assert {quote.sequence_number for quote in server.quotes} == {1, 2}
 
 
 def test_gives_up_when_the_server_falls_silent(serve):

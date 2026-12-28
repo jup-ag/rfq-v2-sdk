@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "senders",
+    srcs = ["senders.rt"],
+    # The settings are those of examples/streaming/BUILD.bazel.
+    const_eval = True,
+    foreign_stack = 1048576,
+    o3 = True,
+    proved = False,
+    root = "senders.rt",
+    rust_deps = [],
+    deps = [
+        "//:rfq_sdk",
+        "//proto:market_maker",
+        "@rattle//library/std",
+        "@rattle_async//runtime:rattle_async",
+    ],
+)

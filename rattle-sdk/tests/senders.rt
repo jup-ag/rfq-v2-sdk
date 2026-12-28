@@ -1,0 +1,56 @@
+//! Two tasks that send on one quote stream, for test_streaming.py. It ends with status 0 once the server has answered
+//! both.
+
+#![targets("x86_64-linux")]
+
+use market_maker::Cluster;
+use rattle_async::{Handle, Runtime};
+use rfq_sdk::{Client, Config, Draft, Error, Level, Pair, QuoteStream, now_micros};
+use std::string::String;
+use std::sync::Arc;
+use std::time::Duration;
+use std::vec::Vec;
+use std::{env, vec};
+
+#[partial]
+#[unconfined]
+async fn send(quotes: Arc<QuoteStream>, sequence_number: u64) -> Result<(), Error> {
+    let draft = Draft {
+        maker_id: env::var("MM_MAKER_ID").unwrap(),
+        maker_address: String::from("address"),
+        sequence_number,
+        cluster: Cluster::CLUSTER_MAINNET,
+        pair: Pair::sol_usdc(),
+        lot_size_base: 1000,
+        expiry_secs: 30,
+        bids: vec![Level { volume: 1, price: 1 }],
+        asks: Vec::new(),
+    };
+    quotes.send(draft.build(now_micros()).unwrap()).await
+}
+
+#[partial]
+#[unconfined]
+async fn send_both(handle: Handle) -> Result<(), Error> {
+    let config = Config {
+        endpoint: env::var("RFQ_ENDPOINT").unwrap(),
+        auth_token: env::var("MM_AUTH_TOKEN").unwrap(),
+        timeout: Duration::from_secs(10),
+    };
+    let quotes = Arc::new(Client::connect(&handle, config).await?.stream_quotes().await?);
+    let first = handle.spawn(send(quotes.clone(), 1));
+    let second = handle.spawn(send(quotes.clone(), 2));
+    first.await.unwrap()?;
+    second.await.unwrap()?;
+    // Ending before that would cancel the stream, and the server might not read them.
+    quotes.next().await?;
+    quotes.next().await?;
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let runtime = Runtime::new(1).unwrap();
+    runtime.run(send_both(runtime.handle().clone())).unwrap().unwrap();
+}

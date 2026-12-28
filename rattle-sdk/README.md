@@ -83,7 +83,9 @@ which takes four to six hours and 32 GiB of memory.
 
 The libraries are pinned in [`MODULE.bazel`](MODULE.bazel) and made for that commit of Rattle: `rattle-grpc`,
 `rattle-h2`, `rattle-tls`, `rattle-async`, `rattle-service` and `rattle-transport`, all by
-[by77er](https://github.com/by77er).
+[by77er](https://github.com/by77er). `rattle-h2` gets [a patch](patches/rattle-h2-idle.patch): without it, a stream
+that waits for the server keeps a CPU core busy. With it, that only happens while two tasks wait for the same
+thing on one stream, so let one task send and one receive.
 
 ## Example
 
@@ -110,9 +112,9 @@ bazel run //:rfq_sdk.dev              # the proofs of this SDK: takes seconds af
 bazel run //examples/streaming:check.dev
 bazel test //:unit
 pip install -e "../python-sdk[dev]"   # the mock server uses its protobuf stubs
-bazel build //examples/streaming && pytest tests
+bazel build //examples/streaming //tests:senders && pytest tests
 ```
 
 ## License
 
-MIT
+MIT. The patch for `rattle-h2` has the license of that library, Apache 2.0.

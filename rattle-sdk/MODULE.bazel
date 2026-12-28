@@ -22,6 +22,11 @@ bazel_dep(name = "rattle_h2", version = "0.1.0")
 git_override(
     module_name = "rattle_h2",
     commit = "7150e3eba610913a4cbff84553b7bdb83252307d",
+    patch_strip = 1,
+    # Without it, a stream that waits for the server uses a whole core, since the task that waits wakes itself.
+    # shortcut: two tasks that wait for the same thing on one stream, such as room to send, still keep each other awake.
+    # When that happens often, rattle-h2 has to keep a list of who waits.
+    patches = ["//:patches/rattle-h2-idle.patch"],
     remote = "https://github.com/by77er/rattle-h2.git",
 )
 
