@@ -63,7 +63,8 @@ see [`tests/README.md`](tests/README.md).
 
 ## Requirements
 
-Python 3.8+. Dependencies (installed by `pip install .`): grpcio, protobuf.
+Python 3.8+. Dependencies (installed by `pip install .`): grpcio, protobuf. It upgrades them when they
+are too old for the stubs that it generates.
 The `dev` extra adds solders and base58 (used by the example and tests), requests, and the test tooling.
 
 ## License

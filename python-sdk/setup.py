@@ -1,7 +1,7 @@
 """Proto-generation build hooks for the Jupiter RFQv2 SDK.
 
-All packaging metadata lives in ``pyproject.toml``; this file exists only to
-regenerate the protobuf stubs at build time.
+All other packaging metadata lives in ``pyproject.toml``; this file exists only to
+regenerate the protobuf stubs at build time, and to depend on what they need.
 
 The Python protobuf stubs (``src/rfq_sdk/protos/market_maker_pb2*.py``) are not
 checked into git — see ``.gitignore``. They are produced from
@@ -24,18 +24,19 @@ Run the generator manually any time::
 """
 
 import sys
+from importlib.metadata import requires
 from pathlib import Path
 
 import setuptools
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-# PEP 621 metadata (``[project]`` in pyproject.toml) needs setuptools >= 61.
+# PEP 621 metadata (``[project]`` in pyproject.toml) needs setuptools >= 61.2.
 # Older versions silently build a nameless, package-less 0.0.0 distribution
 # instead of failing, so refuse rather than mis-install.
-if tuple(int(p) for p in setuptools.__version__.split(".")[:2]) < (61, 0):
+if tuple(int(p) for p in setuptools.__version__.split(".")[:2]) < (61, 2):
     raise SystemExit(
-        f"setuptools>=61.0 is required to build this package "
+        f"setuptools>=61.2 is required to build this package "
         f"(found {setuptools.__version__}); run `pip install -U setuptools`."
     )
 
@@ -83,4 +84,11 @@ class BuildPy(build_py):
         super().run()
 
 
-setup(cmdclass={"build_py": BuildPy})
+setup(
+    cmdclass={"build_py": BuildPy},
+    # The stubs need the same grpcio and protobuf as the grpcio-tools that generate them. No fixed
+    # version of these tools: none has wheels for both the oldest and the newest Python.
+    install_requires=[
+        need for need in requires("grpcio-tools") if need.startswith(("grpcio", "protobuf"))
+    ],
+)

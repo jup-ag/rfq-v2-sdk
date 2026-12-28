@@ -1,12 +1,13 @@
 [build-system]
 # grpcio-tools is needed during the build because setup.py regenerates the
 # Python protobuf stubs (which are intentionally NOT checked into git).
-requires = ["setuptools>=61.0", "wheel", "grpcio-tools>=1.60.0"]
+requires = ["setuptools>=61.2", "wheel", "grpcio-tools>=1.60.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "jupiter-rfq-sdk"
 version = "0.2.0"
+dynamic = ["dependencies"]  # grpcio and protobuf, see setup.py
 description = "Python SDK for Jupiter RFQ market maker integration via gRPC streaming"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -24,10 +25,6 @@ classifiers = [
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
-]
-dependencies = [
-    "grpcio>=1.60.0",
-    "protobuf>=4.25.0",
 ]
 
 [project.optional-dependencies]

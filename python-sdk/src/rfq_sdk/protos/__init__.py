@@ -16,6 +16,8 @@ submodule runs this guard first.
 try:
     from . import market_maker_pb2, market_maker_pb2_grpc  # noqa: F401
 except ImportError as exc:  # pragma: no cover - install-time error
+    if exc.name != __name__:
+        raise  # the stubs are there, but not what they import
     # Absent submodules surface as ImportError ("cannot import name ... from
     # partially initialized module"), not ModuleNotFoundError.
     raise ModuleNotFoundError(
