@@ -8,6 +8,7 @@ the client receives it with stats updated correctly.
 import asyncio
 import socket
 from datetime import timedelta
+from unittest.mock import AsyncMock, Mock
 
 import grpc
 import pytest
@@ -251,4 +252,16 @@ async def test_concurrent_receivers_all_see_end_of_stream():
         asyncio.gather(handle.receive_update(), handle.receive_update()), 2.0
     )
     assert results == [None, None]
+    await handle.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("updates", [["a", "b"], []], ids=["inbox is full", "receiver waits"])
+async def test_a_cancelled_call_ends_the_stream(updates):
+    from rfq_sdk.streaming import StreamHandle
+
+    call = Mock(read=AsyncMock(side_effect=[*updates, asyncio.CancelledError()]))
+    handle = StreamHandle(asyncio.Queue(), call, StreamConfig(send_buffer_size=2))
+    for expected in [*updates, None]:
+        assert await asyncio.wait_for(handle.receive_update(), 2.0) == expected
     await handle.close()

@@ -111,7 +111,7 @@ class StreamHandle:
         self._reader = asyncio.ensure_future(self._read_loop())
 
     def _put_end_nowait(self) -> None:
-        # A full inbox means no receiver is blocked on get(), so dropping is safe.
+        # Dropped when the inbox is full: the receiver that empties it puts the end there again.
         try:
             self._inbox.put_nowait(_END_OF_STREAM)
         except asyncio.QueueFull:
@@ -126,12 +126,10 @@ class StreamHandle:
                     break
                 self._last_update = time.monotonic()
                 await self._inbox.put(update)
-        except asyncio.CancelledError:
-            self._put_end_nowait()
-            raise
         except Exception as exc:  # noqa: BLE001 - surfaced to the receiver
             await self._inbox.put(exc)
-        await self._inbox.put(_END_OF_STREAM)
+        finally:
+            self._put_end_nowait()
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message to the gRPC server.
@@ -152,10 +150,11 @@ class StreamHandle:
         if self._is_closed:
             return None
         update = await self._inbox.get()
+        if self._inbox.empty() and self._reader.done():
+            self._put_end_nowait()  # nothing can follow: the next call must not wait for it
 
         if update is _END_OF_STREAM:
             self._is_closed = True
-            self._put_end_nowait()  # wake any other concurrent receiver
             return None
         if isinstance(update, Exception):
             self._stats.error_encountered()
