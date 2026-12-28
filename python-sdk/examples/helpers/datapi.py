@@ -19,13 +19,11 @@ class TokenPriceData:
     Mirrors the Rust ``TokenPriceData`` struct.
     """
 
-    usd_price: float
-    block_id: int
-    decimals: int
-    price_change24h: float
+    usd_price: float  # 0 if the service has no reliable price
+    block_id: int  # the block the price was computed at
 
 
-# Mirrors Rust's ``DatapiResponse = HashMap<String, TokenPriceData>``.
+# Mirrors Rust's ``DatapiResponse``; a token that the service answers with null is left out.
 DatapiResponse = Dict[str, TokenPriceData]
 
 
@@ -35,6 +33,8 @@ class DatapiClient:
     def __init__(self, host: str):
         self._host = host.rstrip("/")
         self._session = requests.Session()
+        # The service answers 403 to the default name of requests.
+        self._session.headers["User-Agent"] = "jupiter-rfq-sdk"
 
     def fetch_prices(self, token_ids: Iterable[str]) -> DatapiResponse:
         """Fetch prices for a list of token mints."""
@@ -45,19 +45,16 @@ class DatapiClient:
             url, headers={"accept": "application/json"}, timeout=REQUEST_TIMEOUT_SECS
         )
         if response.status_code != 200:
-            raise RuntimeError(
-                f"HTTP error {response.status_code}: {response.text}"
-            )
+            raise RuntimeError(f"HTTP error {response.status_code}")
 
         body = response.json()
         return {
             token: TokenPriceData(
-                usd_price=float(data.get("usdPrice", 0.0)),
-                block_id=int(data.get("blockId", 0)),
-                decimals=int(data.get("decimals", 0)),
-                price_change24h=float(data.get("priceChange24h", 0.0)),
+                usd_price=float(data.get("usdPrice") or 0),
+                block_id=int(data.get("blockId") or 0),
             )
             for token, data in body.items()
+            if data
         }
 
 

@@ -7,6 +7,7 @@ the client receives it with stats updated correctly.
 
 import asyncio
 import socket
+from datetime import timedelta
 
 import grpc
 import pytest
@@ -16,7 +17,7 @@ from rfq_sdk.protos.market_maker_pb2_grpc import (
     MarketMakerIngestionServiceServicer,
     add_MarketMakerIngestionServiceServicer_to_server,
 )
-from rfq_sdk import MarketMakerClient, MarketMakerQuoteBuilder, MarketMakerSwap
+from rfq_sdk import MarketMakerClient, MarketMakerQuoteBuilder, MarketMakerSwap, StreamConfig
 from rfq_sdk.streaming import swap_update_helpers, update_helpers
 
 
@@ -86,27 +87,6 @@ async def test_quote_stream_round_trip(echo_endpoint):
         stats = await stream.get_stats()
         assert stats.messages_sent == 1
         assert stats.updates_received == 1
-    finally:
-        await stream.close()
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_quote_stream_async_iterator(echo_endpoint):
-    """The ``updates()`` helper exposes an async iterator (matches Rust API)."""
-    client = await MarketMakerClient.connect(echo_endpoint)
-    stream = await client.start_streaming()
-    try:
-        await stream.send(_quote())
-        await stream.send(_quote(seq=2))
-
-        seen = 0
-        async for update in stream.updates():
-            assert update_helpers.is_new_quote(update)
-            seen += 1
-            if seen >= 2:
-                break
-        assert seen == 2
     finally:
         await stream.close()
         await client.close()
@@ -199,6 +179,29 @@ async def test_send_after_server_abort_raises(echo_endpoint):
         await asyncio.sleep(0.5)
         with pytest.raises(StreamingError):
             await stream.send(_quote(2))
+    finally:
+        await stream.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_only_messages_from_the_server_are_a_sign_of_life(echo_endpoint):
+    client = await MarketMakerClient.connect(echo_endpoint)
+    stream = await client.start_streaming()
+    config = StreamConfig(inactivity_timeout=timedelta(seconds=0.2))
+    try:
+        await asyncio.sleep(0.3)
+        await stream.send(_quote())
+        assert not await stream.is_healthy(config)
+
+        while stream._inbox.empty():
+            await asyncio.sleep(0.01)
+        assert await stream.is_healthy(config)  # the answer counts before somebody reads it
+
+        assert await stream.receive_update_timeout(2.0) is not None
+        # As if the wall clock had been set forward, like at the start of daylight saving time
+        stream._stats.last_activity -= timedelta(hours=1)
+        assert await stream.is_healthy(config)
     finally:
         await stream.close()
         await client.close()

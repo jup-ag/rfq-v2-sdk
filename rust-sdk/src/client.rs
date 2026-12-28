@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::Request;
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, error, info, instrument};
 
 /// Main client for interacting with the RFQv2
 #[derive(Clone)]
@@ -33,23 +33,16 @@ impl MarketMakerClient {
         Ok(request)
     }
 
-    /// Connect to the RFQv2 service with default configuration
-    #[instrument(skip(endpoint))]
-    pub async fn connect<S: Into<String>>(endpoint: S) -> Result<Self> {
-        Self::connect_with_config(ClientConfig::new(endpoint.into())).await
-    }
-
-    /// Connect to the RFQv2 service with custom configuration
+    /// Connect to the RFQv2 service
     #[instrument(skip(config))]
     pub async fn connect_with_config(config: ClientConfig) -> Result<Self> {
         info!("Connecting to RFQv2 service at {}", config.endpoint);
 
-        // Ensure a rustls CryptoProvider is available for TLS connections
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
+        let timeout = Duration::from_secs(config.timeout_secs);
         let mut endpoint = Endpoint::try_from(config.endpoint.clone())
             .map_err(|e| MarketMakerError::configuration(format!("Invalid endpoint: {}", e)))?
-            .timeout(Duration::from_secs(config.timeout_secs))
+            .timeout(timeout)
+            .connect_timeout(timeout)
             // HTTP/2 keepalive: send PINGs every 10s to prevent load balancers
             // and reverse proxies from dropping idle streaming connections.
             .http2_keep_alive_interval(Duration::from_secs(10))
@@ -66,12 +59,17 @@ impl MarketMakerClient {
         if config.endpoint.starts_with("https://") {
             debug!("Configuring HTTPS connection with HTTP/2 over TLS and ALPN");
             endpoint = endpoint
-                .tls_config(ClientTlsConfig::new().with_native_roots())
+                .tls_config(ClientTlsConfig::new().with_native_roots().timeout(timeout))
                 .map_err(|e| {
                     MarketMakerError::configuration(format!("TLS configuration failed: {}", e))
                 })?;
-        } else {
+        } else if config.endpoint.starts_with("http://") {
             debug!("Using HTTP/2 connection (plain text for development)");
+        } else {
+            // tonic would connect to grpcs:// and the like without encryption
+            return Err(MarketMakerError::configuration(
+                "Invalid endpoint: must start with https:// or http://",
+            ));
         }
 
         let channel = endpoint.connect().await.map_err(|e| {
@@ -128,7 +126,7 @@ impl MarketMakerClient {
     /// Start streaming with automatic sequence number synchronization.
     ///
     /// Returns the stream handle and the sequence number the first quote should use.
-    #[instrument(skip(self), fields(maker_id = %maker_id))]
+    #[instrument(skip(self, auth_token), fields(maker_id = %maker_id))]
     pub async fn start_streaming_with_sync(
         &mut self,
         maker_id: String,
@@ -155,7 +153,7 @@ impl MarketMakerClient {
     }
 
     /// Get the last sequence number for a maker (for synchronization before streaming)
-    #[instrument(skip(self), fields(maker_id = %maker_id))]
+    #[instrument(skip(self, auth_token), fields(maker_id = %maker_id))]
     pub async fn get_last_sequence_number(
         &mut self,
         maker_id: String,
@@ -181,16 +179,15 @@ impl MarketMakerClient {
             );
             Ok(response.last_sequence_number)
         } else {
-            warn!(
-                "Failed to get sequence number for maker {}: {}",
+            Err(MarketMakerError::streaming(format!(
+                "Failed to get the last sequence number for maker {}: {}",
                 maker_id, response.message
-            );
-            Ok(0)
+            )))
         }
     }
 
     /// Get quotes for a specific token pair
-    #[instrument(skip(self))]
+    #[instrument(skip(self, auth_token))]
     pub async fn get_quotes(
         &mut self,
         token_pair: TokenPair,
@@ -252,16 +249,21 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::{Request, Response, Status};
 
-    /// Minimal mock server implementing GetQuotes and StreamQuotes
+    /// Minimal mock server
     struct MockService;
 
     #[tonic::async_trait]
     impl MarketMakerIngestionService for MockService {
         async fn get_last_sequence_number(
             &self,
-            _req: Request<SequenceNumberRequest>,
+            req: Request<SequenceNumberRequest>,
         ) -> std::result::Result<Response<SequenceNumberResponse>, Status> {
-            unimplemented!()
+            let known = req.into_inner().maker_id == "maker";
+            Ok(Response::new(SequenceNumberResponse {
+                last_sequence_number: if known { 7 } else { 0 },
+                success: known,
+                message: if known { "" } else { "unknown maker" }.to_string(),
+            }))
         }
 
         /// Mirrors the ingestion service: the endpoint is authenticated.
@@ -313,11 +315,18 @@ mod tests {
 
         type StreamSwapStream = ReceiverStream<std::result::Result<SwapUpdate, Status>>;
 
+        /// Never sends anything: ends with an error without an API key, stays open with one.
         async fn stream_swap(
             &self,
-            _req: Request<tonic::Streaming<MarketMakerSwap>>,
+            req: Request<tonic::Streaming<MarketMakerSwap>>,
         ) -> std::result::Result<Response<Self::StreamSwapStream>, Status> {
-            unimplemented!()
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            if req.metadata().contains_key("x-api-key") {
+                tokio::spawn(async move { tx.closed().await });
+            } else {
+                let _ = tx.send(Err(Status::unauthenticated("token expired"))).await;
+            }
+            Ok(Response::new(ReceiverStream::new(rx)))
         }
 
         async fn get_quotes(
@@ -479,7 +488,9 @@ mod tests {
         assert_eq!(stats.messages_sent, 1);
         assert_eq!(stats.updates_received, 1);
         assert_eq!(stats.errors_encountered, 0);
+        assert!(stats.last_activity.is_some());
         assert!(stream.is_healthy(Duration::from_secs(30)).await);
+        assert!(!stream.is_healthy(Duration::ZERO).await);
 
         stream.close().await;
         assert!(stream.is_closed());
@@ -487,5 +498,107 @@ mod tests {
             stream.send(MarketMakerQuote::default()).await.is_err(),
             "sending on a closed stream must fail"
         );
+    }
+
+    #[tokio::test]
+    async fn receive_update_returns_the_reason_why_the_server_ended_the_stream() {
+        let mut client = setup_test_client().await;
+        let mut stream = client.start_swap_streaming().await.unwrap();
+        // By now the server has dropped our half of the stream as well
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let result = stream.receive_update().await;
+        assert!(
+            format!("{result:?}").contains("token expired"),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn our_own_messages_are_no_sign_of_life_from_the_server() {
+        let mut client = setup_test_client_with_auth(Some("test-token")).await;
+        let stream = client.start_swap_streaming().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stream.send(MarketMakerSwap::default()).await.unwrap();
+        assert!(!stream.is_healthy(Duration::from_millis(100)).await);
+        assert!(stream.is_healthy(Duration::from_secs(60)).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_sequence_lookup_is_an_error() {
+        let mut client = setup_test_client().await;
+        let known = client.get_last_sequence_number("maker".to_string(), String::new());
+        assert_eq!(known.await.unwrap(), 7);
+        let unknown = client.get_last_sequence_number("nobody".to_string(), String::new());
+        let error = unknown.await.unwrap_err().to_string();
+        assert!(error.contains("unknown maker"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn connecting_to_a_silent_https_server_ends_after_the_timeout() {
+        // The connection is accepted, but nobody answers the TLS handshake
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+        let connecting =
+            MarketMakerClient::connect_with_config(ClientConfig::new(endpoint).with_timeout(1));
+        let result = tokio::time::timeout(Duration::from_secs(10), connecting).await;
+        assert!(matches!(result, Ok(Err(MarketMakerError::Connection(_)))));
+    }
+
+    /// It would send the auth token over an unencrypted connection.
+    #[tokio::test]
+    async fn an_endpoint_without_a_known_scheme_is_refused() {
+        for endpoint in ["rfq.example.com:443", "grpcs://rfq.example.com"] {
+            let result = MarketMakerClient::connect_with_config(ClientConfig::new(endpoint)).await;
+            let refused = matches!(result, Err(MarketMakerError::Configuration(_)));
+            assert!(refused, "{endpoint}");
+        }
+    }
+
+    /// `#[instrument]` logs every argument that it is not told to skip.
+    #[tokio::test]
+    async fn auth_tokens_do_not_reach_the_log() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        // For all threads: otherwise the tests beside this one switch off our log points
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .init();
+
+        let secret = || "SECRET".to_string();
+        let mut client = setup_test_client_with_auth(Some(&secret())).await;
+        client
+            .get_quotes(TokenPair::sol_usdc(), secret())
+            .await
+            .unwrap();
+        let (_, next_sequence) = client
+            .start_streaming_with_sync("maker".to_string(), secret())
+            .await
+            .unwrap();
+        assert_eq!(next_sequence, 8);
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for call in [
+            "connect_with_config",
+            "get_quotes",
+            "start_streaming_with_sync",
+            "get_last_sequence_number",
+        ] {
+            assert!(log.contains(call), "{call}: {log}");
+        }
+        assert!(!log.contains("SECRET"), "{log}");
     }
 }

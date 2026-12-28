@@ -49,31 +49,12 @@ pub struct FillExactInInstruction {
     pub params: FillExactInParams,
 }
 
-/// Named account keys extracted from the instruction's account list.
-///
-/// Keys are stored as raw 32-byte arrays so callers can convert to whatever
-/// pubkey type they prefer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FillAccounts {
-    pub user: [u8; 32],
-    pub fill_authority: [u8; 32],
-    pub user_base_token_account: [u8; 32],
-    pub user_quote_token_account: [u8; 32],
-    pub maker_base_token_account: [u8; 32],
-    pub maker_quote_token_account: [u8; 32],
-    pub base_mint: [u8; 32],
-    pub quote_mint: [u8; 32],
-    pub base_token_program: [u8; 32],
-    pub quote_token_program: [u8; 32],
-    pub instructions_sysvar: [u8; 32],
-}
-
 /// Result of running the sweep simulation against decoded fill data.
 #[derive(Debug, Clone)]
 pub struct FillAnalysis {
     /// Side the taker is on.
     pub taker_side: Side,
-    /// Exact input amount (atoms) the taker supplied.
+    /// Input of the fill (atoms) as far as the route tells it, before a platform fee; 0 = unknown.
     pub amount_in_atoms: u64,
     /// Computed output amount (atoms) the taker would receive.
     pub amount_out_atoms: u64,
@@ -81,7 +62,8 @@ pub struct FillAnalysis {
     pub vwap_ticks: u64,
     /// How many of the provided levels were (partially) consumed.
     pub levels_consumed: usize,
-    /// Total lots filled across all levels.
+    /// Total lots filled across all levels; 0 = the transaction does not tell the size, or buys
+    /// nothing, so count every listed level.
     pub total_lots_filled: u64,
     /// Input amount actually spent (may be less than `amount_in_atoms`
     /// if the last level could not be fully consumed).
@@ -104,24 +86,6 @@ impl FillAnalysis {
             // Ask: taker spent base to get quote
             Side::Ask => self.amount_out_atoms as f64 / self.amount_spent_atoms as f64,
         }
-    }
-}
-
-impl std::fmt::Display for FillAnalysis {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "FillAnalysis {{ side: {}, in: {}, spent: {}, out: {}, vwap_ticks: {}, \
-             levels: {}, lots: {}, eff_price: {:.6} }}",
-            self.taker_side,
-            self.amount_in_atoms,
-            self.amount_spent_atoms,
-            self.amount_out_atoms,
-            self.vwap_ticks,
-            self.levels_consumed,
-            self.total_lots_filled,
-            self.effective_price(),
-        )
     }
 }
 
@@ -151,16 +115,5 @@ impl FillMints {
             base_mint,
             quote_mint,
         }
-    }
-
-}
-
-impl std::fmt::Display for FillMints {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "FillMints {{ input: {}, output: {}, base: {}, quote: {} }}",
-            self.input_mint, self.output_mint, self.base_mint, self.quote_mint,
-        )
     }
 }

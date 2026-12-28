@@ -5,7 +5,7 @@ Mirrors ``rust-sdk/examples/production_streaming.rs``:
 * Uses integer arithmetic for precise financial calculations.
 * Streams orderbooks for SOL/USDC and a custom MCT/USDC SPL token pair.
 * Demonstrates swap streaming with transaction signing via solders.
-* Signs a swap only after the ``decode-tx`` CLI (``cargo install --path
+* Signs a swap only after the ``decode-tx`` CLI (``cargo install --locked --path
   fill-decoder --features cli``) confirms it is a single fill against our live
   quotes; needs ``SOLANA_RPC_URL`` (and optionally ``FILL_DECODER_BIN``).
 """
@@ -15,22 +15,23 @@ import base64
 import logging
 import json
 import os
-import shutil
+import subprocess
 import sys
 import time
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 # Make ``rfq_sdk`` and ``rfq_sdk.protos`` importable when run directly from the repo
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 sys.path.insert(0, _HERE)
 
-import base58  # noqa: E402  pylint: disable=wrong-import-position
-from solders.keypair import Keypair  # type: ignore[import]  noqa: E402
-from solders.message import to_bytes_versioned  # type: ignore[import]  noqa: E402
-from solders.transaction import VersionedTransaction  # type: ignore[import]  noqa: E402
+import base58  # noqa: E402
+import requests  # noqa: E402
+from solders.keypair import Keypair  # noqa: E402
+from solders.message import to_bytes_versioned  # noqa: E402
+from solders.transaction import VersionedTransaction  # noqa: E402
 
-from helpers.datapi import DatapiClient  # noqa: E402  pylint: disable=wrong-import-position
+from helpers.datapi import DatapiClient  # noqa: E402
 from rfq_sdk import (  # noqa: E402
     ClientConfig,
     MarketMakerClient,
@@ -40,6 +41,7 @@ from rfq_sdk import (  # noqa: E402
     SwapMessageType,
     Token,
     TokenPair,
+    TokenPairHelper,
 )
 from rfq_sdk import TimeoutError as StreamTimeoutError  # noqa: E402
 from rfq_sdk.streaming import (  # noqa: E402
@@ -74,7 +76,6 @@ class SolanaTokens:
 PRICE_DECIMALS = 6
 SOL_DECIMALS = 9
 SPL_TOKEN_DECIMALS = 6
-SPL_TOKEN_SCALE = 10 ** SPL_TOKEN_DECIMALS
 PRICE_SCALE = 10 ** PRICE_DECIMALS
 SOL_SCALE = 10 ** SOL_DECIMALS
 BASIS_POINTS_SCALE = 10_000
@@ -89,12 +90,19 @@ VOLUME_TIERS: List[Tuple[int, int]] = [
     (5000 * SOL_SCALE, 60),
 ]
 
-# Short so a slow decode cannot starve the swap loop's pings.
+# A price that moved further than this since the last good one is not quoted.
+MAX_PRICE_JUMP_PERCENT = 10
+# Jupiter wants a swap back within 10 s.
 DECODE_TIMEOUT_SECS = 5
+PING_INTERVAL_SECS = 10
+# Further swaps wait on the stream until one of these is done; each one runs a process.
+MAX_PARALLEL_SWAPS = 64
 # Absorbs the server rounding our price to ticks; never taken from the transaction.
 PRICE_TOLERANCE_BP = 1
-# The builder's 30 s default quote expiry plus 5 s of clock slack.
-MAX_FILL_EXPIRY_SECS = 35
+# How long our quotes are valid, and so the oldest quote we sign a swap on.
+QUOTE_EXPIRY_SECS = 30
+# Our quote expiry plus 5 s of clock slack.
+MAX_FILL_EXPIRY_SECS = QUOTE_EXPIRY_SECS + 5
 SYSTEM_PROGRAM = "11111111111111111111111111111111"
 ADVANCE_NONCE_DATA = b"\x04\x00\x00\x00"
 
@@ -103,21 +111,45 @@ ADVANCE_NONCE_DATA = b"\x04\x00\x00\x00"
 # Pricing helpers
 # ---------------------------------------------------------------------------
 
-def fetch_token_prices(datapi: DatapiClient) -> Tuple[int, int]:
-    """Fetch USD prices for SOL and the custom SPL token. Mirrors Rust helper."""
-    response = datapi.fetch_prices([SolanaTokens.SOL, SolanaTokens.SPL_TOKEN])
+Prices = Dict[str, int]  # USDC prices by mint, scaled by PRICE_SCALE
 
-    sol_data = response.get(SolanaTokens.SOL)
-    if sol_data is None:
+
+def fetch_token_prices(datapi: DatapiClient, last_block: int) -> Tuple[int, Prices]:
+    """Fetch the block of the DatAPI prices and the prices, without the tokens that have none.
+
+    Raises if they are not newer than ``last_block``.
+    """
+    response = datapi.fetch_prices([SolanaTokens.SOL, SolanaTokens.SPL_TOKEN, SolanaTokens.USDC])
+
+    # SOL trades all the time, so its block tells whether the feed still moves.
+    # shortcut: no other block is checked, do so before you quote a token that trades rarely
+    sol = response.get(SolanaTokens.SOL)
+    if sol is None:
         raise RuntimeError("SOL price not found in DatAPI response")
-    sol_price = round(sol_data.usd_price * PRICE_SCALE)
+    if sol.block_id <= last_block:
+        raise RuntimeError(f"the feed has not moved since block {last_block}")
 
-    spl_data = response.get(SolanaTokens.SPL_TOKEN)
-    if spl_data is None:
-        raise RuntimeError("MCT price not found in DatAPI response")
-    spl_price = round(spl_data.usd_price * PRICE_SCALE)
+    # DatAPI gives dollars and we quote in USDC, which is not always worth a dollar.
+    usdc = response.get(SolanaTokens.USDC)
+    if usdc is None or usdc.usd_price <= 0:
+        raise RuntimeError("USDC price not found in DatAPI response")
+    prices = {
+        mint: round(data.usd_price / usdc.usd_price * PRICE_SCALE)
+        for mint, data in response.items()
+    }
+    return sol.block_id, {mint: price for mint, price in prices.items() if price > 0}
 
-    return sol_price, spl_price
+
+def price_problem(price: Optional[int], last: Optional[int]) -> Optional[str]:
+    """Why the pair must not be quoted at this price, or ``None`` if it can be."""
+    if price is None:
+        return "no price"
+    if last is not None and abs(price - last) * 100 > last * MAX_PRICE_JUMP_PERCENT:
+        return (
+            f"price jumped from ${price_to_display(last)} to ${price_to_display(price)}, "
+            "restart to accept it"
+        )
+    return None
 
 
 def price_to_display(price: int) -> str:
@@ -159,15 +191,37 @@ class LiveBook(NamedTuple):
     base_decimals: int
     bids: List[Tuple[int, int]]
     asks: List[Tuple[int, int]]
+    sent_at: float
+    signed: Dict[str, int]  # base atoms signed since the quote was sent, per taker side
+    # The quote before: a customer may still be signing a swap that was built on it.
+    previous: Optional["LiveBook"] = None
 
 
 LiveBooks = Dict[Tuple[str, str], LiveBook]  # keyed by (base_mint, quote_mint)
 
 
+def is_apart(bid: Tuple[int, int], ask: Tuple[int, int]) -> bool:
+    """True if the ask stays above the bid even when we sign both at the edge of the tolerance."""
+    return bid[0] * (10_000 + PRICE_TOLERANCE_BP) < ask[0] * (10_000 - PRICE_TOLERANCE_BP)
+
+
+def set_live_book(live_books: LiveBooks, pair: Tuple[str, str], book: LiveBook) -> None:
+    """Replace the live levels for a pair with the ones just sent, and remember the ones before."""
+    last = live_books.get(pair)
+    if last:
+        # Who buys on one quote and sells on the other would win at our cost.
+        last = last._replace(
+            bids=[old for old in last.bids if all(is_apart(old, new) for new in book.asks)],
+            asks=[old for old in last.asks if all(is_apart(new, old) for new in book.bids)],
+            previous=None,
+        )
+    live_books[pair] = book._replace(previous=last)
+
+
 def refusal_reason(
     decoded: dict, maker: str, live_books: LiveBooks, now: float
 ) -> Optional[str]:
-    """Check ``decode-tx --json`` output against our live quotes.
+    """Check ``decode-tx --json`` output against our live quotes and count its volume.
 
     Returns ``None`` when the transaction is safe to sign, else why not.
     """
@@ -186,14 +240,32 @@ def refusal_reason(
     mints = entry.get("mints")
     if not mints or any(m.startswith("Lookup") for m in mints.values()):
         return "mints are unresolved (address lookup table)"
-    book = live_books.get((mints["base_mint"], mints["quote_mint"]))
+    pair = (mints["base_mint"], mints["quote_mint"])
+    book = live_books.get(pair)
     if book is None:
         return f"pair {mints['base_mint']}/{mints['quote_mint']} is not quoted by us"
+    # A quote from the future is expired too: our clock was set back, so its age is unknown.
+    quotes = [q for q in (book.previous, book) if q and 0 <= now - q.sent_at <= QUOTE_EXPIRY_SECS]
+    if book not in quotes:
+        return "our last quote has expired"
 
     fill = entry["fill"]
     if fill["expire_at"] > now + MAX_FILL_EXPIRY_SECS:
         return "fill expires too far in the future"
-    return price_reason(fill, book)
+
+    side = fill["taker_side"]
+    # The quote before comes first: its volume is of use only while customers still sign on it.
+    for quote in quotes:
+        reason = price_reason(fill, quote)
+        signed = quote.signed.get(side, 0) + traded_volume(fill)
+        quoted = sum(volume for _, volume in (quote.asks if side == "Bid" else quote.bids))
+        if reason is None and signed > quoted:
+            reason = "our quoted volume is used up"
+        if reason is None:
+            counted = quote._replace(signed={**quote.signed, side: signed})
+            live_books[pair] = counted if quote is book else book._replace(previous=counted)
+            break
+    return reason
 
 
 def price_reason(fill: dict, book: LiveBook) -> Optional[str]:
@@ -213,7 +285,8 @@ def price_reason(fill: dict, book: LiveBook) -> Optional[str]:
     for level in fill["levels"]:
         if lot_size == 0:
             return "fill has a zero lot size"
-        price_f = level["px_ticks"] * fill["tick_size_qpb"] * 10 ** book.base_decimals // lot_size
+        # Still times lot_size: dividing would round in the taker's favour.
+        price_f = level["px_ticks"] * fill["tick_size_qpb"] * 10 ** book.base_decimals
         need = level["qty_lots"] * lot_size
         while need > 0:
             if left == 0:
@@ -221,7 +294,7 @@ def price_reason(fill: dict, book: LiveBook) -> Optional[str]:
                 if index >= len(ours):
                     return "fill exceeds our live volume"
                 left = ours[index][1]
-            ours_price = ours[index][0]
+            ours_price = ours[index][0] * lot_size
             if side == "Bid" and price_f * 10_000 < ours_price * (10_000 - PRICE_TOLERANCE_BP):
                 return "fill price is below our ask"
             if side == "Ask" and price_f * 10_000 > ours_price * (10_000 + PRICE_TOLERANCE_BP):
@@ -232,6 +305,16 @@ def price_reason(fill: dict, book: LiveBook) -> Optional[str]:
     return None
 
 
+def traded_volume(fill: dict) -> int:
+    """Base atoms this fill trades."""
+    lots = fill["analysis"]["total_lots_filled"]
+    if lots == 0:
+        # shortcut: the transaction does not tell the size of the trade, so count every level it
+        # lists, often our whole side. If you get many such swaps, give them their own counter
+        lots = sum(level["qty_lots"] for level in fill["levels"])
+    return lots * fill["lot_size_base"]
+
+
 def uses_durable_nonce(transaction: VersionedTransaction) -> bool:
     """True if any instruction is the System Program's AdvanceNonceAccount."""
     keys = list(transaction.message.account_keys)
@@ -240,6 +323,34 @@ def uses_durable_nonce(transaction: VersionedTransaction) -> bool:
         and bytes(ix.data)[:4] == ADVANCE_NONCE_DATA
         for ix in transaction.message.instructions
     )
+
+
+def require_decoder(decoder_bin: str) -> None:
+    """Exit unless ``decode-tx`` runs and is 0.2.0 or later; older ones have no ``--version``."""
+    try:
+        subprocess.run(
+            [decoder_bin, "--version"], check=True, capture_output=True, timeout=DECODE_TIMEOUT_SECS
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"error: decode-tx is missing or too old ({exc}); run `cargo install --locked --path "
+            "fill-decoder --features cli` again or set FILL_DECODER_BIN"
+        ) from exc
+
+
+def require_rpc(rpc_url: str) -> None:
+    """Exit unless the RPC knows USDC; else a wrong address shows up only with the first swap."""
+    accounts = [[SolanaTokens.USDC], {"encoding": "base64"}]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts", "params": accounts}
+    try:
+        response = requests.post(rpc_url, json=body, timeout=DECODE_TIMEOUT_SECS)
+        result = response.json().get("result") if response.ok else None
+        if result and any(result.get("value") or []):
+            return
+        problem = f"HTTP {response.status_code}, no USDC mint in the answer"
+    except requests.RequestException as exc:
+        problem = type(exc).__name__  # not its text: that shows the URL, which may carry an API key
+    raise SystemExit(f"error: SOLANA_RPC_URL does not work ({problem})")
 
 
 async def decode_transaction(unsigned_tx_base64: str, maker: str, decoder_bin: str, rpc_url: str) -> dict:
@@ -276,9 +387,18 @@ async def process_and_sign_transaction(
     """
     logger.info("Processing transaction for swap UUID: %s", swap_uuid)
     maker = str(keypair.pubkey())
-    transaction = VersionedTransaction.from_bytes(base64.b64decode(unsigned_tx_base64))
+    raw_tx = base64.b64decode(unsigned_tx_base64)
+    if raw_tx[:1] >= b"\x80":  # solders also reads v1 transactions, decode-tx does not
+        raise RuntimeError("unsupported transaction version")
+    transaction = VersionedTransaction.from_bytes(raw_tx)
     if uses_durable_nonce(transaction):
         raise RuntimeError("durable-nonce transactions are not signed")
+    num_signers = transaction.message.header.num_required_signatures
+    signer_keys = list(transaction.message.account_keys)[:num_signers]
+    if keypair.pubkey() not in signer_keys:
+        raise RuntimeError("maker key is not a required signer")
+    if keypair.pubkey() == signer_keys[0]:
+        raise RuntimeError("maker key is the fee payer")
     decoded = await decode_transaction(unsigned_tx_base64, maker, decoder_bin, rpc_url)
     try:
         reason = refusal_reason(decoded, maker, live_books, time.time())
@@ -287,10 +407,6 @@ async def process_and_sign_transaction(
     if reason is not None:
         raise RuntimeError(reason)
 
-    num_signers = transaction.message.header.num_required_signatures
-    signer_keys = list(transaction.message.account_keys)[:num_signers]
-    if keypair.pubkey() not in signer_keys:
-        raise RuntimeError("maker key is not a required signer")
     # Sign only the maker's own slot; the taker's signature slot stays as is.
     sigs = list(transaction.signatures)
     sigs[signer_keys.index(keypair.pubkey())] = keypair.sign_message(
@@ -305,38 +421,71 @@ async def process_and_sign_transaction(
 # Swap stream handling
 # ---------------------------------------------------------------------------
 
+def keep_alive(message_type: int) -> MarketMakerSwap:
+    """A ping or a pong."""
+    return MarketMakerSwap(message_type=message_type, swap_uuid="", signed_transaction="")
+
+
+async def answer_swap(
+    swap_stream,
+    swap_uuid: str,
+    unsigned_tx: str,
+    keypair: Keypair,
+    live_books: LiveBooks,
+    decoder_bin: str,
+    rpc_url: str,
+) -> None:
+    """Check, sign and send back one swap."""
+    try:
+        signed_tx = await process_and_sign_transaction(
+            swap_uuid, unsigned_tx, keypair, live_books, decoder_bin, rpc_url
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Refusing to sign swap %s: %s", swap_uuid, exc)
+        return
+    try:
+        await swap_stream.send(MarketMakerSwap(
+            message_type=SwapMessageType.SWAP_MESSAGE_TYPE_SWAP_SUBMIT,
+            swap_uuid=swap_uuid,
+            signed_transaction=signed_tx,
+        ))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to send signed tx: %s", exc)
+
+
 async def run_swap_stream(
     swap_stream,
     keypair: Keypair,
-    stream_config: StreamConfig,
     live_books: LiveBooks,
     decoder_bin: str,
     rpc_url: str,
 ) -> None:
     """Run the swap streaming loop. Mirrors Rust ``run_swap_stream``."""
     swap_count = 0
-    health_check_counter = 0
+    # One task per swap, so that a slow decode holds up no other swap.
+    answers: Set[asyncio.Task] = set()
     last_ping = asyncio.get_event_loop().time()
-    ping_interval = 10.0
 
     logger.info("Swap stream started with keep-alive monitoring")
 
     while True:
         # Send periodic pings to keep the connection alive
         now = asyncio.get_event_loop().time()
-        if now - last_ping >= ping_interval:
-            ping = MarketMakerSwap(
-                message_type=SwapMessageType.SWAP_MESSAGE_TYPE_PING,
-                swap_uuid="",
-                signed_transaction="",
-            )
+        if now - last_ping >= PING_INTERVAL_SECS:
+            # The server answers every ping, so a long silence means that nobody is there.
+            if not await swap_stream.is_healthy():
+                logger.error("The server has gone silent on the swap stream")
+                break
             try:
-                await swap_stream.send(ping)
+                await swap_stream.send(keep_alive(SwapMessageType.SWAP_MESSAGE_TYPE_PING))
                 logger.info("Sent ping to server")
                 last_ping = now
             except Exception as exc:  # noqa: BLE001
                 logger.error("Failed to send ping: %s", exc)
                 break
+
+        if len(answers) >= MAX_PARALLEL_SWAPS:
+            await asyncio.wait(answers, return_when=asyncio.FIRST_COMPLETED)
 
         # Receive updates with a short timeout
         try:
@@ -348,7 +497,9 @@ async def run_swap_stream(
             logger.warning("Swap stream closed by server")
             break
 
-        health_check_counter += 1
+        if update.message_type == SwapMessageType.SWAP_MESSAGE_TYPE_PING:
+            await swap_stream.send(keep_alive(SwapMessageType.SWAP_MESSAGE_TYPE_PONG))
+            continue
 
         if swap_helpers.is_pong(update):
             logger.info("Received pong from server")
@@ -379,33 +530,16 @@ async def run_swap_stream(
             swap_uuid, unsigned_tx = details
             swap_count += 1
             logger.info("Swap #%d: %s", swap_count, swap_uuid)
-            try:
-                signed_tx = await process_and_sign_transaction(
-                    swap_uuid, unsigned_tx, keypair, live_books, decoder_bin, rpc_url
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Refusing to sign swap %s: %s", swap_uuid, exc)
-                continue
-            outbound = MarketMakerSwap(
-                message_type=SwapMessageType.SWAP_MESSAGE_TYPE_SWAP_SUBMIT,
-                swap_uuid=swap_uuid,
-                signed_transaction=signed_tx,
-            )
-            try:
-                await swap_stream.send(outbound)
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Failed to send signed tx: %s", exc)
-                break
+            answer = asyncio.create_task(answer_swap(
+                swap_stream, swap_uuid, unsigned_tx, keypair, live_books, decoder_bin, rpc_url
+            ))
+            answers.add(answer)  # asyncio itself does not keep a running task alive
+            answer.add_done_callback(answers.discard)
         else:
             logger.info(
                 "Received other swap update type: %s",
                 swap_helpers.update_type_description(update),
             )
-
-        if health_check_counter >= 10:
-            if not await swap_stream.is_healthy(stream_config):
-                logger.warning("Swap stream health check failed - possible connection issue")
-            health_check_counter = 0
 
     logger.info("Swap stream completed: %d swaps processed", swap_count)
     final_stats = await swap_stream.get_stats()
@@ -492,8 +626,7 @@ async def drain_quote_updates(stream) -> None:
         except StreamTimeoutError:
             return
         if update is None:
-            logger.warning("Quote stream closed by server while draining updates")
-            return
+            raise RuntimeError("quote stream closed by server")
         log_quote_update(update)
 
 
@@ -503,112 +636,78 @@ async def run_quote_stream(
     maker_id: str,
     maker_address: str,
     datapi: DatapiClient,
-    sol_price: int,
-    spl_token_price: int,
+    first_prices: Tuple[int, Prices],
     live_books: LiveBooks,
 ) -> None:
     """Run the quote streaming loop. Mirrors Rust ``run_quote_stream``."""
     quote_counter = 0
-    price_refresh_counter = 0
-    price_refresh_interval = 5
-    spl_pair = spl_token_usdc_pair()
+    pairs = [TokenPairHelper.sol_usdc(), spl_token_usdc_pair()]
+    last_block, last_prices = first_prices
 
     while True:
-        if price_refresh_counter >= price_refresh_interval:
-            try:
-                new_sol, new_spl = await asyncio.to_thread(fetch_token_prices, datapi)
-            except Exception as exc:  # noqa: BLE001
-                # Stale prices are worse than no quotes: retry until a fetch succeeds.
-                logger.warning("Failed to refresh prices from DatAPI: %s. Not quoting", exc)
-                await asyncio.sleep(10.0)
-                await drain_quote_updates(stream)
-                continue
-            if new_sol != sol_price:
-                logger.info(
-                    "Updated SOL price: $%s -> $%s",
-                    price_to_display(sol_price),
-                    price_to_display(new_sol),
-                )
-            if new_spl != spl_token_price:
-                logger.info(
-                    "Updated MCT price: $%s -> $%s",
-                    price_to_display(spl_token_price),
-                    price_to_display(new_spl),
-                )
-            sol_price, spl_token_price = new_sol, new_spl
-            price_refresh_counter = 0
-
-        # --- Quote 1: SOL/USDC ---
-        builder = (
-            MarketMakerQuoteBuilder()
-            .maker_id(maker_id)
-            .sol_usdc_pair()
-            .sequence_number(next_sequence)
-            .expiry_time_secs(60)
-            .maker_address(maker_address)
-            .lot_size_base(10 ** 3)
-        )
-        builder, sol_bids, sol_asks = _build_volume_tiers(builder, sol_price)
-
-        try:
-            sol_quote = builder.build()
-            live_books[(SolanaTokens.SOL, SolanaTokens.USDC)] = LiveBook(
-                SOL_DECIMALS, sol_bids, sol_asks
-            )
-            await stream.send(sol_quote)
-            logger.info(
-                "SOL/USDC  Quote #%d sent (seq: %d) - %d levels, $%s-$%s",
-                quote_counter + 1,
-                next_sequence,
-                len(sol_bids),
-                price_to_display(min(p for p, _ in sol_bids)),
-                price_to_display(max(p for p, _ in sol_asks)),
-            )
-            next_sequence += 1
-            quote_counter += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Failed to send SOL/USDC quote: %s", exc)
-            break
-
-        await drain_quote_updates(stream)
-        await asyncio.sleep(0.1)
-
-        # --- Quote 2: SPL Token / USDC ---
-        builder = (
-            MarketMakerQuoteBuilder()
-            .maker_id(maker_id)
-            .token_pair(spl_pair)
-            .sequence_number(next_sequence)
-            .expiry_time_secs(60)
-            .maker_address(maker_address)
-            .lot_size_base(10 ** max(0, SPL_TOKEN_DECIMALS - PRICE_DECIMALS))
-        )
-        builder, spl_bids, spl_asks = _build_volume_tiers(builder, spl_token_price)
-
-        try:
-            spl_quote = builder.build()
-            live_books[(SolanaTokens.SPL_TOKEN, SolanaTokens.USDC)] = LiveBook(
-                SPL_TOKEN_DECIMALS, spl_bids, spl_asks
-            )
-            await stream.send(spl_quote)
-            logger.info(
-                "MCT/USDC  Quote #%d sent (seq: %d) - %d levels, $%s-$%s",
-                quote_counter + 1,
-                next_sequence,
-                len(spl_bids),
-                price_to_display(min(p for p, _ in spl_bids)),
-                price_to_display(max(p for p, _ in spl_asks)),
-            )
-            next_sequence += 1
-            quote_counter += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Failed to send MCT/USDC quote: %s", exc)
-            break
-
-        await drain_quote_updates(stream)
-        price_refresh_counter += 1
+        # Also before the first quote: DatAPI needs some seconds to move on from the first prices.
         await asyncio.sleep(10.0)
         await drain_quote_updates(stream)
+
+        # The server answers every quote, but it may be silent while we have no price to quote.
+        if live_books and not await stream.is_healthy():
+            logger.error("The server has gone silent on the quote stream")
+            return
+
+        # Every quote carries a new price from DatAPI.
+        try:
+            last_block, prices = await asyncio.to_thread(fetch_token_prices, datapi, last_block)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No new prices from DatAPI: %s", exc)
+            prices = {}
+
+        for pair in pairs:
+            base, quote_token = pair.base_token, pair.quote_token
+            name = f"{base.symbol}/{quote_token.symbol}"
+            key = (base.address, quote_token.address)
+            price = prices.get(base.address)
+            problem = price_problem(price, last_prices.get(base.address))
+            if problem is not None:
+                # Our last quote may be wrong by now, so stop signing on it too.
+                logger.warning("%s  not quoted: %s", name, problem)
+                live_books.pop(key, None)
+                continue
+            last_prices = {**last_prices, base.address: price}
+
+            builder = (
+                MarketMakerQuoteBuilder()
+                .maker_id(maker_id)
+                .token_pair(pair)
+                .sequence_number(next_sequence)
+                .expiry_time_secs(QUOTE_EXPIRY_SECS)
+                .maker_address(maker_address)
+                .lot_size_base(10 ** max(0, base.decimals - quote_token.decimals))
+            )
+            builder, bids, asks = _build_volume_tiers(builder, price)
+
+            try:
+                quote = builder.build()
+                book = LiveBook(base.decimals, bids, asks, sent_at=time.time(), signed={})
+                set_live_book(live_books, key, book)
+                await stream.send(quote)
+                logger.info(
+                    "%s  Quote #%d sent (seq: %d) - %d levels, $%s-$%s",
+                    name,
+                    quote_counter + 1,
+                    next_sequence,
+                    len(bids),
+                    price_to_display(min(p for p, _ in bids)),
+                    price_to_display(max(p for p, _ in asks)),
+                )
+                next_sequence += 1
+                quote_counter += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Failed to send %s quote: %s", name, exc)
+                await drain_quote_updates(stream)  # raises with the reason, if the server gave one
+                return
+
+            await drain_quote_updates(stream)
+            await asyncio.sleep(0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -623,25 +722,18 @@ async def main() -> int:
     maker_id = require_env("MM_MAKER_ID")
     rpc_url = require_env("SOLANA_RPC_URL")
     endpoint = require_env("RFQ_ENDPOINT")
+    del os.environ["SOLANA_PRIVATE_KEY"], os.environ["MM_AUTH_TOKEN"]  # not for decode-tx
     decoder_bin = os.environ.get("FILL_DECODER_BIN", "decode-tx")
-    if shutil.which(decoder_bin) is None:
-        raise SystemExit(
-            f"error: {decoder_bin!r} not found; run `cargo install --path fill-decoder "
-            "--features cli` or set FILL_DECODER_BIN"
-        )
+    require_decoder(decoder_bin)
+    require_rpc(rpc_url)
 
-    datapi_url = os.environ.get("DATAPI_URL", "https://datapi.jup.ag")
-    if not os.environ.get("DATAPI_URL"):
-        logger.warning("DATAPI_URL not set - using default %s", datapi_url)
-    datapi = DatapiClient(datapi_url)
+    datapi = DatapiClient(os.environ.get("DATAPI_URL", "https://datapi.jup.ag"))
 
     try:
-        sol_price, spl_price = await asyncio.to_thread(fetch_token_prices, datapi)
+        first_prices = await asyncio.to_thread(fetch_token_prices, datapi, 0)
     except Exception as exc:  # noqa: BLE001
         logger.error("Failed to fetch prices from DatAPI: %s", exc)
         return 1
-    logger.info("SOL price: $%s", price_to_display(sol_price))
-    logger.info("MCT price: $%s", price_to_display(spl_price))
 
     config = ClientConfig(endpoint=endpoint).with_auth_token(auth_token)
 
@@ -678,11 +770,11 @@ async def main() -> int:
         asyncio.create_task(
             run_quote_stream(
                 stream, next_sequence, maker_id, str(keypair.pubkey()),
-                datapi, sol_price, spl_price, live_books,
+                datapi, first_prices, live_books,
             )
         ),
         asyncio.create_task(
-            run_swap_stream(swap_stream, keypair, stream_config, live_books, decoder_bin, rpc_url)
+            run_swap_stream(swap_stream, keypair, live_books, decoder_bin, rpc_url)
         ),
     }
     try:

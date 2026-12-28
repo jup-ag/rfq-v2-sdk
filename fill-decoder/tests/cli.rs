@@ -1,0 +1,68 @@
+//! Runs `decode-tx` the way the Python example does.
+#![cfg(feature = "cli")]
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::io::{Read, Write};
+use std::process::{Command, Output};
+
+// REAL_TX2 of lib.rs: the taker sells 4 lots into a level of 1000, and the quote mint is entry 40
+// of a lookup table
+const TX: &str = "AlPlBOM0/PJtMdGe0Umk2ZL+l83VLIZlnto+clZr77+LZpMHjFOMhyn8d9paVwW2MUB5yfiVF9rQoqDX+HdVZgQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAIBBQuWmpufqjVYZfnyuFyDIYJfGWS2mAfjxKCUSfgP6ocw/3bk5le5izsp4223iXZnE4grlusUmzXQL4KHUihpkIa4FRxK4rsywvjpGrtIXvcwlTqIfhWBjuSSKYumfXogybHMphZItU08AEZ6ahGHYgLn6pzxnUhwhDZJYTR1tfeVfdtjecj/osn4Wsppt6OzLN+qBRRBwfnZU+16g1g0LNZ01wzdbD2DjJmsVeUGo84syt1HfCXTCpDzC/xmIqVkziGGVoqJoXHQv3NrqnA8ud4Fpk5exDk5GSvBfPxu23BzewMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAACeTUjwGeOKmNaN8QhVjkQuAyPqrOdqWbR2vIsdN/sy4EedVb8jHAbu50xW7OaBUH/bGy3qP0jlECsc2iVrwTjwan1RcYe9FmNdrUBFX9wsDBJMaPIVZ1pdu6y18IAAAASNIEZ4DY6P0pwzwN89l81A/PZUIvzSKvmhMEoq6GJccDBwAFAjrVAAAHAAkDQCsAAAAAAAAJFwACAwYMDg4JCwkIAAECAwQFBgwODgoNWLtk+swxxK8UAAk9AAAAAADYNAwAAAAAADIAAAAAAAEAAAB4ASwAAACVbp1pAAAAAAEAAAAAAAAAQEIPAAAAAAABAAAANg0DAAAAAADoAwAAAAAAABAnAAEBKb+VBypPvwTfcXWT5zi8zCEnKBXCRxqA2fn1VbDUhCUABAAoAhQ=";
+const MAKER: &str = "917Yp1mesMs14d32kDwH4uNocdhuB67QzzaYKezkjy4B";
+const MCT: &str = "A3QAoKnf3jFcCfTGvEpE7KVBMZqXQJwvwt6Uc4UExkDp";
+const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+fn decode_tx(args: &[&str], rpc_url: &str) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decode-tx"));
+    command.args(args).env("RPC_URL", rpc_url).output().unwrap()
+}
+
+/// The Python example decides with the exit code and these values.
+#[test]
+fn reports_the_fill_and_fails_for_a_key_that_is_not_exclusive() {
+    let rpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_url = format!("http://{}", rpc.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let usdc = bs58::decode(USDC).into_vec().unwrap();
+        let table = STANDARD.encode([vec![0; 56 + 40 * 32], usdc].concat());
+        let body = serde_json::json!({"result": {"value": [{"data": [table, "base64"]}]}});
+        let body = body.to_string();
+        for socket in rpc.incoming() {
+            let mut socket = socket.unwrap();
+            let _ = socket.read(&mut [0; 4096]).unwrap();
+            let head = format!("connection: close\r\ncontent-length: {}", body.len());
+            write!(socket, "HTTP/1.1 200 OK\r\n{head}\r\n\r\n{body}").unwrap();
+        }
+    });
+    for (key, code) in [(MAKER, 0), ("somebody else", 1)] {
+        let output = decode_tx(&["--base64", TX, "--check", key, "--json"], &rpc_url);
+        assert_eq!(output.status.code(), Some(code));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["exclusivity"][0]["is_exclusive"], code == 0);
+        assert_eq!(json["fills"].as_array().unwrap().len(), 1);
+        let entry = &json["fills"][0];
+        assert_eq!(entry["fill"]["taker_side"], "Ask");
+        assert_eq!(entry["fill"]["expire_at"], 1_771_925_141);
+        assert_eq!(entry["fill"]["tick_size_qpb"], 1);
+        assert_eq!(entry["fill"]["lot_size_base"], 1_000_000);
+        assert_eq!(entry["fill"]["analysis"]["total_lots_filled"], 4);
+        let levels = serde_json::json!([{ "px_ticks": 199_990, "qty_lots": 1000 }]);
+        assert_eq!(entry["fill"]["levels"], levels);
+        assert_eq!(entry["mints"]["base_mint"], MCT);
+        assert_eq!(entry["mints"]["quote_mint"], USDC);
+        let mut accounts = entry["accounts"].as_array().unwrap().iter();
+        let authority = accounts.find(|a| a["label"] == "fill_authority").unwrap();
+        assert_eq!(authority["pubkey"], MAKER);
+    }
+}
+
+#[test]
+fn knows_its_version_and_does_not_show_the_rpc_url() {
+    let rpc_url = "http://127.0.0.1:1/?api-key=SECRET";
+    assert!(decode_tx(&["--version"], rpc_url).status.success());
+    for args in [&["--help"][..], &["--tx", "signature"]] {
+        let output = decode_tx(args, rpc_url);
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+}

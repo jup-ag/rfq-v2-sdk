@@ -34,9 +34,55 @@ and pass that file to `protoc --descriptor_set_in=market_maker.protoset`.
 ## Swap signing
 
 Both examples check every swap before they sign it. The transaction must hold exactly one RFQ fill,
-your key must appear only in that fill as its fill authority, and the pair, prices and size must
-match the quotes you last sent. They then sign only your own signature slot. The checks use
+your key must appear only in that fill as its fill authority, somebody else must pay the transaction
+fee, and the pair, prices and size must match one of your last two quotes: a customer may still be
+signing a swap on the previous one. Quotes older than 30 seconds do not count, and no quote is signed
+for more than its volume. The examples then sign only your own signature slot. The checks use
 [`fill-decoder`](fill-decoder) (the Python example calls its `decode-tx` CLI).
+
+What to know before you run them with real money:
+
+- The volume is counted per side of a quote, not per price level. Many small swaps can together take
+  the whole side at your best price.
+- Some transactions do not tell the size of the trade, for example when your trade is a later step of a
+  route. Every level they list then counts as sold, usually the whole side. So such a swap is usually
+  signed only on a quote that has sold nothing on that side yet, and it uses up that side of that quote.
+- A swap counts when it is signed, even if it never reaches the chain. Your next quote starts from zero.
+- The price of a swap can be up to 0.01 % worse for you than your quote, because the server rounds prices.
+- A signed swap stays valid until it expires, up to 35 seconds. A customer can wait and send it only when
+  the price has moved in their favour. With good timing they can do that with six of your quotes at once,
+  so quote only what you can afford six times.
+- When your price moves by nearly your spread or more, some prices of your previous quote no longer count:
+  those at which a customer could buy from you and sell back to you at a profit.
+- The examples believe what your Solana RPC says about address lookup tables. Use a provider you trust.
+- Keep the clock of your machine in sync. When it is more than 5 seconds behind, good swaps are refused.
+  When it is ahead, the examples sign swaps that stay valid for longer.
+
+## Prices
+
+Both examples ask DatAPI for new prices before every quote and convert them from dollars to USDC.
+They neither quote nor sign for a pair that has no good price at that moment: the request fails, the
+feed stands still, the token has no price, or its price is more than 10 % away from the last good one.
+After a real move of that size, restart the example to accept the new price.
+
+The examples check that the block number of the SOL price grows from request to request, not how old a
+price is. The price of another token comes from its last trade, which can be up to 7 days ago: check its
+`blockId` too before you quote a token that trades rarely.
+
+## Running all day
+
+Both examples exit with code 1 when a stream ends, or when the server no longer answers their pings or
+quotes for 2 minutes. They do not reconnect by themselves. Run them under a tool that starts them again
+after a short pause, such as systemd with `Restart=always` and `RestartSec=5`. Every start opens both
+streams again and asks the server for the last sequence number.
+
+Every start also takes the first prices as they are. So a restart, also an automatic one, ends the pause
+after a price jump. When you see such a pause in the log, check the price. If it is wrong, stop the service
+(`systemctl stop <name>`) until it is right again. Do not only end the example: systemd starts it again,
+and it then accepts the wrong price.
+
+A service does not search `~/.cargo/bin`: for the Python example, set `FILL_DECODER_BIN` to the full path
+of `decode-tx`.
 
 ## SDKs
 
@@ -49,7 +95,7 @@ cd rust-sdk
 cargo run --example production_streaming
 ```
 
-**Requirements:** Rust 1.70+, Tokio runtime
+**Requirements:** Rust 1.88+, Tokio runtime
 
 ---
 
@@ -58,7 +104,7 @@ cargo run --example production_streaming
 Python SDK with asyncio support. See [`python-sdk/README.md`](python-sdk/README.md)
 
 ```bash
-cargo install --path fill-decoder --features cli   # the example checks swaps with decode-tx
+cargo install --locked --path fill-decoder --features cli   # needs Rust 1.88+; the example checks swaps with decode-tx
 cd python-sdk
 pip install -e ".[dev]"
 python examples/production_streaming.py

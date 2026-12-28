@@ -35,7 +35,7 @@ The example needs `pip install ".[dev]"` (solders, base58, requests), Python 3.9
 `decode-tx` binary, which it uses to check every swap before signing it:
 
 ```bash
-cargo install --path fill-decoder --features cli   # from the repo root
+cargo install --locked --path fill-decoder --features cli   # from the repo root, needs Rust 1.88+
 export SOLANA_PRIVATE_KEY=...   # base58 maker keypair
 export MM_AUTH_TOKEN=...        # RFQ auth token
 export MM_MAKER_ID=...          # maker id
@@ -46,7 +46,11 @@ python examples/production_streaming.py
 ```
 
 All of the above are required; the example exits with an error if one is missing. It refuses to
-sign any swap that is not a single fill against its own live quotes.
+sign any swap that is not a single fill against its own live quotes. Run the `cargo install` line
+again after every update of this repo: the example does not start with a `decode-tx` before 0.2.0.
+
+The example does not reconnect by itself: read "Running all day" in the [root README](../README.md)
+before you use it for real trades.
 
 ## Tests
 
