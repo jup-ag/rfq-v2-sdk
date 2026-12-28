@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate the Python protobuf stubs from ``protos/market_maker.proto``.
 
-Run from a clone of the repo to materialise ``src/protos/market_maker_pb2.py``
-and ``src/protos/market_maker_pb2_grpc.py`` (which are intentionally **not**
+Run from a clone of the repo to materialise ``src/rfq_sdk/protos/market_maker_pb2.py``
+and ``src/rfq_sdk/protos/market_maker_pb2_grpc.py`` (which are intentionally **not**
 checked into git — see ``.gitignore``).
 
 Usage::
@@ -18,7 +18,7 @@ from pathlib import Path
 def generate(repo_root: Path) -> None:
     proto_dir = repo_root.parent / "protos"
     proto_file = proto_dir / "market_maker.proto"
-    out_dir = repo_root / "src" / "protos"
+    out_dir = repo_root / "src" / "rfq_sdk" / "protos"
 
     if not proto_file.is_file():
         raise SystemExit(f"Cannot find proto file: {proto_file}")

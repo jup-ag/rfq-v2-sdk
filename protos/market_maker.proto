@@ -1,3 +1,6 @@
+// Snapshot of the RFQ v2 API that the SDKs in this repo are built from.
+// It can lag behind the live server: do not use it as the API reference.
+// The server's gRPC reflection is the only source of truth (see "API schema" in README.md).
 syntax = "proto2";
 
 package market_maker;

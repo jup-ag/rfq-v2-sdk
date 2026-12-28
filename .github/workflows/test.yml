@@ -1,0 +1,39 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked --features cli
+        working-directory: fill-decoder
+      - run: cargo test --locked
+        working-directory: rust-sdk
+
+  python:
+    runs-on: ubuntu-24.04 # newer ones have no Python 3.9
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      # The SDK must replace versions that are too old for its stubs
+      - run: pip install grpcio==1.60.0 protobuf==4.25.0
+        if: matrix.python-version == '3.9'
+      - run: pip install -e ".[dev]"
+        working-directory: python-sdk
+      - run: pytest -m "not integration"
+        working-directory: python-sdk

@@ -1,31 +1,39 @@
 """Tests for :class:`MarketMakerClient`.
 
 Mirrors the inline ``#[cfg(test)] mod tests`` block in
-``rust-sdk/src/client.rs``: a minimal in-process gRPC server implements only
-``GetQuotes`` and we assert the client wires the request/response through
+``rust-sdk/src/client.rs``, with a server that knows no maker and answers only
+``GetQuotes``: we assert that the client wires the request/response through
 correctly.
 """
 
 import socket
+from unittest.mock import Mock
 
 import grpc
 import pytest
 
-from protos.market_maker_pb2 import (
+from rfq_sdk.protos.market_maker_pb2 import (
     Cluster,
+    GetAllOrderbooksResponse,
     GetQuotesResponse,
     MarketMakerQuote,
     PriceLevel,
+    SequenceNumberResponse,
 )
-from protos.market_maker_pb2_grpc import (
+from rfq_sdk.protos.market_maker_pb2_grpc import (
     MarketMakerIngestionServiceServicer,
     add_MarketMakerIngestionServiceServicer_to_server,
 )
-from rfq_sdk import MarketMakerClient, TokenPairHelper
+from rfq_sdk import ConfigurationError, MarketMakerClient, MarketMakerError, TokenPairHelper
 
 
 class MockMarketMakerService(MarketMakerIngestionServiceServicer):
-    """Minimal mock that only implements ``GetQuotes`` — mirrors the Rust mock."""
+    """Knows no maker and only answers ``GetQuotes``."""
+
+    async def GetLastSequenceNumber(self, request, context):  # noqa: N802 - gRPC method name
+        return SequenceNumberResponse(
+            success=False, last_sequence_number=0, message="unknown maker"
+        )
 
     async def GetQuotes(self, request, context):  # noqa: N802 - gRPC method name
         # Echo back a single fake quote for the requested pair
@@ -94,7 +102,8 @@ async def test_get_quotes_preserves_token_pair(mock_server):
     """Mirrors Rust ``test_get_quotes_preserves_token_pair``."""
     client = await MarketMakerClient.connect(mock_server)
     try:
-        pair = TokenPairHelper.eth_usdc()
+        pair = TokenPairHelper.sol_usdc()
+        pair.base_token.symbol = "ETH"
         resp = await client.get_quotes(pair, "test-token")
 
         # The mock echoes back the requested token pair
@@ -111,3 +120,75 @@ async def test_client_context_manager(mock_server):
     async with await MarketMakerClient.connect(mock_server) as client:
         resp = await client.get_quotes(TokenPairHelper.sol_usdc(), "test-token")
         assert len(resp.quotes) == 1
+
+
+@pytest.mark.asyncio
+async def test_endpoint_with_trailing_slash_connects(mock_server):
+    """A URL copied with its trailing slash must not end up in the host name."""
+    async with await MarketMakerClient.connect(mock_server + "/") as client:
+        resp = await client.get_quotes(TokenPairHelper.sol_usdc(), "test-token")
+        assert len(resp.quotes) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_sequence_lookup_is_an_error(mock_server):
+    """Quotes that start at 1 again would all be rejected."""
+    async with await MarketMakerClient.connect(mock_server) as client:
+        with pytest.raises(MarketMakerError, match="unknown maker"):
+            await client.start_streaming_with_sync("maker")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["", "rfq.example.com:443", "HTTPS://rfq.example.com"])
+async def test_endpoint_without_a_known_scheme_is_refused(endpoint):
+    """It would send the auth token over an unencrypted connection."""
+    with pytest.raises(ConfigurationError, match="https://"):
+        await MarketMakerClient.connect(endpoint, "test-token")
+
+
+@pytest.mark.asyncio
+async def test_https_endpoint_uses_tls(monkeypatch):
+    secure_channel = Mock()
+    monkeypatch.setattr(grpc.aio, "secure_channel", secure_channel)
+    await MarketMakerClient.connect("https://rfq.example.com/")
+    assert secure_channel.call_args.args[0] == "rfq.example.com"
+
+
+class _DeadlineRecorder(MarketMakerIngestionServiceServicer):
+    """Records the deadline each unary call arrived with."""
+
+    def __init__(self):
+        self.remaining = {}
+
+    async def GetLastSequenceNumber(self, request, context):  # noqa: N802
+        self.remaining["seq"] = context.time_remaining()
+        return SequenceNumberResponse(success=True, last_sequence_number=7, message="")
+
+    async def GetQuotes(self, request, context):  # noqa: N802
+        self.remaining["quotes"] = context.time_remaining()
+        return GetQuotesResponse()
+
+    async def GetAllOrderbooks(self, request, context):  # noqa: N802
+        self.remaining["orderbooks"] = context.time_remaining()
+        return GetAllOrderbooksResponse(timestamp=0)
+
+
+@pytest.mark.asyncio
+async def test_unary_calls_carry_a_deadline():
+    service = _DeadlineRecorder()
+    server = grpc.aio.server()
+    add_MarketMakerIngestionServiceServicer_to_server(service, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    client = await MarketMakerClient.connect(f"http://127.0.0.1:{port}")
+    try:
+        _, next_sequence = await client.start_streaming_with_sync("m")
+        assert next_sequence == 8
+        await client.get_quotes(TokenPairHelper.sol_usdc())
+        await client.get_all_orderbooks()
+        assert set(service.remaining) == {"seq", "quotes", "orderbooks"}
+        for remaining in service.remaining.values():
+            assert remaining is not None and 0 < remaining <= 31  # 30 s deadline, plus rounding
+    finally:
+        await client.close()
+        await server.stop(0)

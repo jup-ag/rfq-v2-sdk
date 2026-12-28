@@ -10,7 +10,7 @@ pub type Result<T> = std::result::Result<T, FillDecoderError>;
 pub struct FillDecoderError(String);
 
 impl FillDecoderError {
-    /// Create a validation / format error (wrong discriminator, missing accounts).
+    /// Create a validation / format error (wrong discriminator, zero tick or lot size).
     pub fn validation<S: Into<String>>(msg: S) -> Self {
         Self(format!("validation error: {}", msg.into()))
     }

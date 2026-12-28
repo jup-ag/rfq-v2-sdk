@@ -1,17 +1,18 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::error::Error;
+use std::time::Duration;
 
-#[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenPriceData {
-    pub usd_price: f64,
-    pub block_id: u64,
-    pub decimals: u8,
-    pub price_change24h: f64,
+    pub usd_price: Option<f64>,
+    /// The block the price was computed at
+    pub block_id: Option<u64>,
 }
 
-pub type DatapiResponse = HashMap<String, TokenPriceData>;
+/// Prices by mint; a token without a reliable price is missing or empty
+pub type DatapiResponse = HashMap<String, Option<TokenPriceData>>;
 
 pub struct DatapiClient {
     client: reqwest::Client,
@@ -19,11 +20,13 @@ pub struct DatapiClient {
 }
 
 impl DatapiClient {
-    pub fn new(url: &str) -> Self {
-        Self {
-            client: reqwest::Client::new(),
+    pub fn new(url: &str) -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()?,
             host: url.to_string(),
-        }
+        })
     }
 
     pub async fn fetch_prices(
@@ -40,13 +43,14 @@ impl DatapiClient {
             .get(&url)
             .header("accept", "application/json")
             .send()
-            .await?;
+            .await
+            .map_err(|e| format!("{e:?}"))?;
 
         if !response.status().is_success() {
             return Err(format!("HTTP error: {}", response.status()).into());
         }
 
-        let price_response: DatapiResponse = response.json().await?;
+        let price_response: DatapiResponse = response.json().await.map_err(|e| format!("{e:?}"))?;
         Ok(price_response)
     }
 }

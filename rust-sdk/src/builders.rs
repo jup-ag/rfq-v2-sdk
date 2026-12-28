@@ -141,9 +141,13 @@ impl MarketMakerQuoteBuilder {
             .lot_size_base
             .ok_or_else(|| MarketMakerError::validation("lot_size_base is required"))?;
 
+        let sequence_number = self
+            .sequence_number
+            .ok_or_else(|| MarketMakerError::validation("sequence_number is required"))?;
+
         Ok(MarketMakerQuote {
             timestamp: now_micros(),
-            sequence_number: self.sequence_number.unwrap_or(1),
+            sequence_number,
             quote_expiry_time: self.quote_expiry_time,
             maker_id,
             cluster: self.cluster as i32,
@@ -161,5 +165,24 @@ impl MarketMakerQuote {
     /// Create a new builder
     pub fn builder() -> MarketMakerQuoteBuilder {
         MarketMakerQuoteBuilder::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_without_sequence_number_is_a_validation_error() {
+        let result = MarketMakerQuote::builder()
+            .maker_id("maker")
+            .sol_usdc_pair()
+            .bid_level(1, 100)
+            .maker_address("addr".to_string())
+            .lot_size_base(1000)
+            .build();
+
+        let err = result.expect_err("sequence_number must be required");
+        assert!(err.to_string().contains("sequence_number is required"));
     }
 }

@@ -7,13 +7,14 @@ real-time updates.
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import AsyncIterator, Optional, Union
+from typing import Optional, Union
 
 import grpc
 
-from protos.market_maker_pb2 import (
+from .protos.market_maker_pb2 import (
     MarketMakerQuote,
     MarketMakerSwap,
     QuoteUpdate,
@@ -43,10 +44,6 @@ class StreamConfig:
         self.send_buffer_size = size
         return self
 
-    def with_inactivity_timeout(self, timeout: timedelta) -> "StreamConfig":
-        self.inactivity_timeout = timeout
-        return self
-
 
 # --- Connection statistics -------------------------------------------------
 
@@ -54,7 +51,8 @@ class StreamConfig:
 class ConnectionStats:
     """Generic connection statistics for monitoring stream health.
 
-    ``connected_at`` and ``last_activity`` are :class:`datetime` instances.
+    ``connected_at`` and ``last_activity`` (the last message from the server)
+    are :class:`datetime` instances.
     """
 
     messages_sent: int = 0
@@ -68,7 +66,6 @@ class ConnectionStats:
 
     def message_sent(self) -> None:
         self.messages_sent += 1
-        self.activity()
 
     def update_received(self) -> None:
         self.updates_received += 1
@@ -77,17 +74,14 @@ class ConnectionStats:
     def error_encountered(self) -> None:
         self.errors_encountered += 1
 
-    def time_since_last_activity(self) -> Optional[timedelta]:
-        if self.last_activity is None:
-            return None
-        return datetime.now() - self.last_activity
-
     def elapsed(self) -> timedelta:
         """Time elapsed since the connection was established."""
         return datetime.now() - self.connected_at
 
 
 # --- Stream handle ---------------------------------------------------------
+
+_END_OF_STREAM = object()
 
 class StreamHandle:
     """Handle for managing a bidirectional gRPC stream.
@@ -109,24 +103,44 @@ class StreamHandle:
         self._kind = kind
         self._is_closed = False
         self._stats = ConnectionStats()
-        self._stats_lock = asyncio.Lock()
+        self._last_update = time.monotonic()  # the wall clock can jump
+        # Cancelling a pending grpc.aio read() cancels the whole call, so a
+        # single task owns the read and timeouts only cancel the queue wait.
+        # Bounded so a caller that never receives backpressures the reader (as gRPC flow control did).
+        self._inbox: asyncio.Queue = asyncio.Queue(maxsize=self._config.send_buffer_size)
+        self._reader = asyncio.ensure_future(self._read_loop())
+
+    def _put_end_nowait(self) -> None:
+        # Dropped when the inbox is full: the receiver that empties it puts the end there again.
+        try:
+            self._inbox.put_nowait(_END_OF_STREAM)
+        except asyncio.QueueFull:
+            pass
+
+    async def _read_loop(self) -> None:
+        """Move updates from the call onto the inbox; the end or an error is queued last."""
+        try:
+            while True:
+                update = await self._update_stream.read()
+                if update is None or update is grpc.aio.EOF:
+                    break
+                self._last_update = time.monotonic()
+                await self._inbox.put(update)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the receiver
+            await self._inbox.put(exc)
+        finally:
+            self._put_end_nowait()
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message to the gRPC server.
 
-        Raises :class:`StreamingError` if the stream is closed.
+        Raises :class:`StreamingError` if the stream is closed or the server
+        has ended it.
         """
-        if self._is_closed:
+        if self._is_closed or self._update_stream.done():
             raise StreamingError("Stream has been closed")
-        try:
-            await self._queue.put(msg)
-        except Exception as exc:  # pragma: no cover - asyncio.Queue does not raise
-            async with self._stats_lock:
-                self._stats.error_encountered()
-            raise StreamingError(f"Failed to send message: {exc}") from exc
-
-        async with self._stats_lock:
-            self._stats.message_sent()
+        await self._queue.put(msg)
+        self._stats.message_sent()
 
     async def receive_update(self) -> Optional[InboundUpdate]:
         """Receive the next update from the gRPC server.
@@ -135,24 +149,20 @@ class StreamHandle:
         """
         if self._is_closed:
             return None
-        try:
-            update = await self._update_stream.read()
-        except asyncio.CancelledError:
+        update = await self._inbox.get()
+        if self._inbox.empty() and self._reader.done():
+            self._put_end_nowait()  # nothing can follow: the next call must not wait for it
+
+        if update is _END_OF_STREAM:
             self._is_closed = True
             return None
-        except grpc.RpcError as rpc_err:
-            async with self._stats_lock:
-                self._stats.error_encountered()
-            raise GrpcError(rpc_err) from rpc_err
+        if isinstance(update, Exception):
+            self._stats.error_encountered()
+            if isinstance(update, grpc.RpcError):
+                raise GrpcError(update) from update
+            raise StreamingError(f"Stream reader failed: {update}") from update
 
-        # gRPC aio uses an end-of-stream sentinel; both ``None`` and
-        # ``grpc.aio.EOF`` indicate the stream is finished.
-        if update is None or update is grpc.aio.EOF:
-            self._is_closed = True
-            return None
-
-        async with self._stats_lock:
-            self._stats.update_received()
+        self._stats.update_received()
         return update
 
     async def receive_update_timeout(self, timeout_secs: float) -> Optional[InboundUpdate]:
@@ -179,6 +189,9 @@ class StreamHandle:
         except asyncio.QueueFull:
             pass
 
+        self._reader.cancel()
+        self._put_end_nowait()
+
         # Cancel the inbound stream
         try:
             self._update_stream.cancel()
@@ -187,40 +200,18 @@ class StreamHandle:
 
         logger.info("%s shutdown completed", self._kind.capitalize())
 
-    async def is_closed(self) -> bool:
-        """Check if the stream is closed."""
-        return self._is_closed
-
     async def get_stats(self) -> ConnectionStats:
         """Return a snapshot of the connection statistics."""
-        async with self._stats_lock:
-            return ConnectionStats(
-                messages_sent=self._stats.messages_sent,
-                updates_received=self._stats.updates_received,
-                errors_encountered=self._stats.errors_encountered,
-                connected_at=self._stats.connected_at,
-                last_activity=self._stats.last_activity,
-            )
+        return replace(self._stats)
 
     async def is_healthy(self, config: Optional[StreamConfig] = None) -> bool:
-        """Return ``True`` while the stream has had recent activity.
+        """Return ``True`` while the server has sent something recently.
 
         Uses :attr:`StreamConfig.inactivity_timeout`.
         """
         cfg = config or self._config
-        async with self._stats_lock:
-            since = self._stats.time_since_last_activity()
-            if since is not None:
-                return since <= cfg.inactivity_timeout
-            return self._stats.elapsed() < cfg.inactivity_timeout
-
-    async def updates(self) -> AsyncIterator[InboundUpdate]:
-        """Async generator yielding updates until the stream ends."""
-        while not self._is_closed:
-            update = await self.receive_update()
-            if update is None:
-                break
-            yield update
+        silent_for = time.monotonic() - self._last_update
+        return silent_for <= cfg.inactivity_timeout.total_seconds()
 
 
 # Aliases kept for readable type hints at call sites.
@@ -262,18 +253,6 @@ class update_helpers:  # noqa: N801 - mirrors Rust module name
     def get_status_message(update: QuoteUpdate) -> Optional[str]:
         msg = getattr(update, "status_message", "")
         return msg if msg else None
-
-    @staticmethod
-    def update_type_description(update: QuoteUpdate) -> str:
-        if update.update_type == UpdateType.UPDATE_TYPE_NEW:
-            return "New Quote"
-        if update.update_type == UpdateType.UPDATE_TYPE_UPDATED:
-            return "Updated Quote"
-        if update.update_type == UpdateType.UPDATE_TYPE_EXPIRED:
-            return "Expired Quote"
-        if update.update_type == UpdateType.UPDATE_TYPE_REJECTED:
-            return "Rejected Quote"
-        return "System Message"
 
 
 # --- Swap update helpers (mirrors `swap_update_helpers` mod) ---------------

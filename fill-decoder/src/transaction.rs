@@ -1,13 +1,12 @@
 //! Transaction and message decoding for Solana V0 / Legacy transactions.
 
-use crate::aggregator::decode_jupiter_rfq_fill;
+use crate::aggregator::{decode_jupiter_rfq_fill, JUPITER_PROGRAM_ID};
 use crate::analysis::analyze_fill;
 use crate::decode::{
     decode_fill_instruction, is_fill_exact_in, read_u8, FILL_ACCOUNT_LABELS,
     FILL_EXACT_IN_ACCOUNT_COUNT, RFQ_V2_PROGRAM_ID,
 };
 use crate::error::FillDecoderError;
-use crate::scanner::scan_for_embedded_fill;
 use crate::types::{FillAnalysis, FillExactInInstruction, FillMints, Side};
 
 /// Solana sysvar pubkey: `Sysvar1nstructions1111111111111111111111111`.
@@ -115,7 +114,6 @@ pub struct DecodedTransaction {
 /// Anchored on the RFQ v2 program ID (which Jupiter's CPI dispatch passes as
 /// the entry preceding each step's accounts), then validated against the
 /// expected `fill_exact_in` signature shape:
-///   - position 0 (`user`) must be a writable signer,
 ///   - position 1 (`fill_authority`) must be a signer,
 ///   - position 10 (`instructions_sysvar`) must be the sysvar pubkey **OR** a
 ///     lookup-table placeholder (since the sysvar may live in an ALT).
@@ -131,9 +129,7 @@ where
         if block_start + FILL_EXACT_IN_ACCOUNT_COUNT > account_indices.len() {
             continue;
         }
-        let user = resolve(account_indices[block_start]);
-        let fill_authority = resolve(account_indices[block_start + 1]);
-        if !user.is_signer || !user.is_writable || !fill_authority.is_signer {
+        if !resolve(account_indices[block_start + 1]).is_signer {
             continue;
         }
         let sysvar = resolve(account_indices[block_start + 10]);
@@ -236,6 +232,10 @@ pub fn decode_transaction_base64(input: &str) -> crate::Result<DecodedTransactio
 pub fn decode_transaction_bytes(data: &[u8]) -> crate::Result<DecodedTransaction> {
     let mut offset = 0;
 
+    // Version 1 starts with its version, the formats before it with the number of signatures.
+    if data.first().is_some_and(|first| first & 0x80 != 0) {
+        return Err(FillDecoderError::other("unsupported transaction version"));
+    }
     let num_sigs = read_compact_u16(data, &mut offset)? as usize;
     let mut signatures = Vec::with_capacity(num_sigs);
     for _ in 0..num_sigs {
@@ -249,16 +249,6 @@ pub fn decode_transaction_bytes(data: &[u8]) -> crate::Result<DecodedTransaction
         signatures,
         message,
     })
-}
-
-/// Decode a base-64 encoded Solana message (**without** signatures).
-pub fn decode_message_base64(input: &str) -> crate::Result<DecodedMessage> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let bytes = STANDARD
-        .decode(input)
-        .map_err(|e| FillDecoderError::other(format!("invalid base64: {e}")))?;
-    let mut offset = 0;
-    parse_message(&bytes, &mut offset)
 }
 
 /// Raw intermediate instruction before account resolution.
@@ -281,11 +271,13 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
     }
 
     // Version prefix
-    let version = if data[*offset] & 0x80 != 0 {
-        *offset += 1;
-        MessageVersion::V0
-    } else {
-        MessageVersion::Legacy
+    let version = match data[*offset] {
+        0x80 => {
+            *offset += 1;
+            MessageVersion::V0
+        }
+        0x81.. => return Err(FillDecoderError::other("unsupported message version")),
+        _ => MessageVersion::Legacy,
     };
 
     // Header
@@ -410,30 +402,42 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
             };
 
             let is_rfq_program = program_id == RFQ_V2_PROGRAM_ID;
-            let is_direct_fill = is_fill_exact_in(&raw.data);
+            let is_jupiter_program = program_id == JUPITER_PROGRAM_ID;
+            let is_direct_fill = is_rfq_program && is_fill_exact_in(&raw.data);
 
-            // Auto-detect fill: either a direct fill_exact_in instruction,
-            // or an embedded fill within a CPI caller (e.g. Jupiter route).
+            // A fill is only trusted from the program that executes it: a direct
+            // fill_exact_in from the RFQ program, an embedded one from Jupiter.
             let fill = if is_direct_fill {
                 decode_fill_instruction(&raw.data)
                     .ok()
                     .and_then(|ix| analyze_fill(&ix).ok().map(|a| (ix, a)))
+            } else if is_jupiter_program {
+                decode_jupiter_rfq_fill(&raw.data)
             } else {
-                // Try IDL-based aggregator decoding first, then heuristic scan.
-                decode_jupiter_rfq_fill(&raw.data).or_else(|| scan_for_embedded_fill(&raw.data))
+                None
             };
 
-            // For embedded fills, locate the 11-account fill_exact_in block
-            // inside the parent (e.g. Jupiter route) instruction's accounts so
-            // we can both read mints from it and label its accounts.
-            let embedded_block_start = if fill.is_some() && !(is_direct_fill && is_rfq_program) {
-                find_embedded_fill_block(&raw.account_indices, &resolve)
+            // An embedded fill needs exactly one RFQ program account and its
+            // 11-account block; otherwise the route is ambiguous or a decoy.
+            let rfq_program_count = raw
+                .account_indices
+                .iter()
+                .filter(|&&idx| resolve(idx).pubkey == RFQ_V2_PROGRAM_ID)
+                .count();
+            let embedded_block_start =
+                if fill.is_some() && !is_direct_fill && rfq_program_count == 1 {
+                    find_embedded_fill_block(&raw.account_indices, &resolve)
+                } else {
+                    None
+                };
+            let fill = if is_direct_fill || embedded_block_start.is_some() {
+                fill
             } else {
                 None
             };
 
             let fill_mints = fill.as_ref().and_then(|(fill_ix, _)| {
-                let block_start = if is_direct_fill && is_rfq_program {
+                let block_start = if is_direct_fill {
                     Some(0)
                 } else {
                     embedded_block_start
@@ -453,7 +457,7 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
                 .map(|(pos, &idx)| {
                     let mut acct = resolve(idx);
                     // Direct fill: standard 11-account layout starts at position 0.
-                    if is_direct_fill && is_rfq_program && pos < FILL_ACCOUNT_LABELS.len() {
+                    if is_direct_fill && pos < FILL_ACCOUNT_LABELS.len() {
                         acct.label = Some(FILL_ACCOUNT_LABELS[pos].to_string());
                     }
                     // Embedded fill: 11-account block starts at embedded_block_start.

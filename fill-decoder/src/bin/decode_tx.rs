@@ -1,10 +1,12 @@
 //! CLI tool for decoding RFQ v2 `fill_exact_in` transactions.
 
 use clap::Parser;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
     name = "decode-tx",
+    version,
     about = "Decode RFQ v2 fill_exact_in transactions from Solana",
     long_about = "Decode and analyse RFQ v2 fill_exact_in instructions embedded \
                   in Solana transactions.  Supports direct base-64 decoding, \
@@ -16,21 +18,18 @@ struct Cli {
     #[arg(long, group = "input")]
     base64: Option<String>,
 
-    /// Hidden backward-compatible alias for --base64.
-    #[arg(long, group = "input", hide = true)]
-    message_hash: Option<String>,
-
     /// Transaction signature to fetch from Solana RPC and decode.
     /// Requires the RPC_URL environment variable or --rpc-url.
     #[arg(long, group = "input")]
     tx: Option<String>,
 
     /// Solana RPC URL (overrides the RPC_URL env var).
-    #[arg(long, env = "RPC_URL")]
+    #[arg(long, env = "RPC_URL", hide_env_values = true)]
     rpc_url: Option<String>,
 
     /// Public key(s) to check for fill-exclusivity.
     /// May be repeated: --check <PK1> --check <PK2>
+    /// Exits with status 1 (after printing) if any key is not exclusive.
     #[arg(long = "check", value_name = "PUBKEY")]
     check_keys: Vec<String>,
 
@@ -99,10 +98,11 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
 
     let resp = client
         .post(rpc_url)
+        .timeout(Duration::from_secs(30))
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| format!("HTTP request failed: {:?}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("RPC returned HTTP {}", resp.status()));
@@ -111,7 +111,7 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
     let rpc_resp: rpc::Response<rpc::TransactionResult> = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse RPC response: {e}"))?;
+        .map_err(|e| format!("Failed to parse RPC response: {:?}", e.without_url()))?;
 
     if let Some(err) = rpc_resp.error {
         return Err(format!("RPC error ({}): {}", err.code, err.message));
@@ -124,9 +124,35 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
     Ok(result.transaction.0)
 }
 
+/// How long a failed request for lookup tables is repeated; the Python example runs one
+/// `decode-tx` per swap and stops it after 5 s
+const RPC_RETRY_TIME: Duration = Duration::from_millis(4500);
+/// A request without an answer must leave time for another one
+const RPC_REQUEST_TIME: Duration = Duration::from_secs(2);
+
+/// Like `request_lookup_tables`, but repeat a failed request: the RPC provider may refuse or
+/// ignore some requests of a burst.
+async fn fetch_lookup_tables(
+    rpc_url: &str,
+    addresses: &[String],
+) -> Result<fill_decoder::LookupTableMap, String> {
+    let mut last_error = String::new();
+    let repeat = async {
+        loop {
+            match request_lookup_tables(rpc_url, addresses).await {
+                Ok(tables) => return tables,
+                Err(e) => last_error = e,
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let tables = tokio::time::timeout(RPC_RETRY_TIME, repeat).await;
+    tables.map_err(|_| last_error)
+}
+
 /// Fetch the address-lookup-table account data for each of the given addresses
 /// and parse them into pubkey lists.
-async fn fetch_lookup_tables(
+async fn request_lookup_tables(
     rpc_url: &str,
     addresses: &[String],
 ) -> Result<fill_decoder::LookupTableMap, String> {
@@ -146,10 +172,11 @@ async fn fetch_lookup_tables(
 
     let resp = client
         .post(rpc_url)
+        .timeout(RPC_REQUEST_TIME)
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| format!("HTTP request failed: {:?}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("RPC returned HTTP {}", resp.status()));
@@ -158,7 +185,7 @@ async fn fetch_lookup_tables(
     let rpc_resp: rpc::Response<rpc::AccountsResult> = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse RPC response: {e}"))?;
+        .map_err(|e| format!("Failed to parse RPC response: {:?}", e.without_url()))?;
 
     if let Some(err) = rpc_resp.error {
         return Err(format!("RPC error ({}): {}", err.code, err.message));
@@ -168,7 +195,7 @@ async fn fetch_lookup_tables(
         .ok_or_else(|| "RPC returned null result for getMultipleAccounts".to_string())?;
 
     let mut map = fill_decoder::LookupTableMap::new();
-    for (addr, info) in addresses.iter().zip(result.value.into_iter()) {
+    for (addr, info) in addresses.iter().zip(result.value) {
         let Some(info) = info else { continue };
         let raw = match STANDARD.decode(&info.data.0) {
             Ok(b) => b,
@@ -288,14 +315,14 @@ fn tx_to_json(
 async fn main() {
     let cli = Cli::parse();
 
-    let b64 = if let Some(b64) = cli.base64.or(cli.message_hash) {
+    let b64 = if let Some(b64) = cli.base64 {
         b64
     } else if let Some(sig) = cli.tx {
         let rpc_url = cli.rpc_url.as_deref().unwrap_or_else(|| {
             eprintln!("Error: --tx requires an RPC URL. Set RPC_URL env var or pass --rpc-url");
             std::process::exit(1);
         });
-        eprintln!("Fetching tx {} from {} …", sig, rpc_url);
+        eprintln!("Fetching tx {sig} …"); // not the URL, it may carry an API key
         match fetch_transaction_base64(rpc_url, &sig).await {
             Ok(data) => data,
             Err(e) => {
@@ -335,12 +362,11 @@ async fn main() {
         }
     }
 
-    let exclusivity: Vec<fill_decoder::ExclusivityReport> = if !cli.check_keys.is_empty() {
-        let keys: Vec<&str> = cli.check_keys.iter().map(|s| s.as_str()).collect();
-        fill_decoder::check_fill_exclusivity_multi(&tx.message, &keys)
-    } else {
-        Vec::new()
-    };
+    let exclusivity: Vec<fill_decoder::ExclusivityReport> = cli
+        .check_keys
+        .iter()
+        .map(|key| fill_decoder::check_fill_exclusivity(&tx.message, key))
+        .collect();
 
     if cli.json {
         let json = tx_to_json(&tx, &exclusivity);
@@ -353,6 +379,48 @@ async fn main() {
             for report in &exclusivity {
                 println!("  {report}");
             }
+        }
+    }
+
+    if exclusivity.iter().any(|r| !r.is_exclusive()) {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rpc_errors_do_not_leak_the_url() {
+        // Port 1 refuses the connection; the API key in the URL must not reach the error text.
+        let err = request_lookup_tables("http://127.0.0.1:1/?api-key=SECRET", &["x".to_string()])
+            .await
+            .unwrap_err();
+        assert!(!err.contains("SECRET"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn repeats_a_request_that_the_rpc_refuses_or_does_not_answer() {
+        use std::io::{Read, Write};
+        for refusal in [Some("429 Too Many Requests"), None] {
+            let rpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let rpc_url = format!("http://{}", rpc.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let mut open = Vec::new(); // without an answer, the connection stays open
+                let found = (Some("200 OK"), r#"{"result":{"value":[null]}}"#);
+                for (status, body) in [(refusal, ""), found] {
+                    let (mut socket, _) = rpc.accept().unwrap();
+                    let _ = socket.read(&mut [0; 4096]).unwrap();
+                    let head = format!("connection: close\r\ncontent-length: {}", body.len());
+                    if let Some(status) = status {
+                        write!(socket, "HTTP/1.1 {status}\r\n{head}\r\n\r\n{body}").unwrap();
+                    }
+                    open.push(socket);
+                }
+            });
+            let tables = fetch_lookup_tables(&rpc_url, &["x".to_string()]).await;
+            assert!(tables.unwrap().is_empty());
         }
     }
 }

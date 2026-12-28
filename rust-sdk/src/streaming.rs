@@ -7,7 +7,6 @@
 use crate::error::{MarketMakerError, Result};
 use crate::types::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 use tonic::Streaming;
@@ -18,8 +17,8 @@ pub struct StreamHandle<Out, In> {
     sender: mpsc::UnboundedSender<Out>,
     /// Direct gRPC stream of incoming updates from the server
     pub update_receiver: Streaming<In>,
-    stats: Arc<Mutex<ConnectionStats>>,
-    is_closed: Arc<AtomicBool>,
+    stats: Mutex<ConnectionStats>,
+    is_closed: AtomicBool,
 }
 
 /// Stream of outbound [`MarketMakerQuote`]s and inbound [`QuoteUpdate`]s
@@ -33,8 +32,8 @@ impl<Out, In> StreamHandle<Out, In> {
         Self {
             sender,
             update_receiver,
-            stats: Arc::new(Mutex::new(ConnectionStats::default())),
-            is_closed: Arc::new(AtomicBool::new(false)),
+            stats: Mutex::new(ConnectionStats::default()),
+            is_closed: AtomicBool::new(false),
         }
     }
 
@@ -54,15 +53,17 @@ impl<Out, In> StreamHandle<Out, In> {
 
     /// Receive the next update from the gRPC server.
     ///
-    /// `Ok(None)` means the server closed the stream.
+    /// `Ok(None)` means the server closed the stream. No update is lost when this future is
+    /// dropped before it is ready, for example in a `tokio::select!`.
     pub async fn receive_update(&mut self) -> Result<Option<In>> {
-        if self.is_closed() {
+        // Not `is_closed()`: the server drops our half first, and its reason is still to be read
+        if self.is_closed.load(Ordering::Relaxed) {
             return Ok(None);
         }
 
         match self.update_receiver.message().await {
             Ok(Some(update)) => {
-                self.stats.lock().await.update_received();
+                self.stats.get_mut().update_received();
                 Ok(Some(update))
             }
             Ok(None) => {
@@ -71,7 +72,7 @@ impl<Out, In> StreamHandle<Out, In> {
                 Ok(None)
             }
             Err(e) => {
-                self.stats.lock().await.error_encountered();
+                self.stats.get_mut().error_encountered();
                 Err(MarketMakerError::Grpc(e))
             }
         }
@@ -84,12 +85,12 @@ impl<Out, In> StreamHandle<Out, In> {
             .map_err(|_| MarketMakerError::timeout("Timed out waiting for update"))?
     }
 
-    /// Whether the stream has seen traffic within `inactivity_timeout`
+    /// Whether an update has been received within `inactivity_timeout`
     pub async fn is_healthy(&self, inactivity_timeout: Duration) -> bool {
         let stats = self.stats.lock().await;
         match stats.time_since_last_activity() {
             Some(idle) => idle <= inactivity_timeout,
-            // No activity yet, but the connection is new
+            // Nothing yet, but the connection may be new
             None => stats.connected_at.elapsed() < inactivity_timeout,
         }
     }
@@ -131,6 +132,7 @@ pub struct ConnectionStats {
     pub updates_received: u64,
     pub errors_encountered: u64,
     pub connected_at: Instant,
+    /// When the last update was received
     pub last_activity: Option<Instant>,
 }
 
@@ -149,7 +151,6 @@ impl Default for ConnectionStats {
 impl ConnectionStats {
     fn message_sent(&mut self) {
         self.messages_sent += 1;
-        self.last_activity = Some(Instant::now());
     }
 
     fn update_received(&mut self) {
@@ -161,7 +162,7 @@ impl ConnectionStats {
         self.errors_encountered += 1;
     }
 
-    /// Time since the last successful send or receive
+    /// Time since the last update was received
     pub fn time_since_last_activity(&self) -> Option<Duration> {
         self.last_activity.map(|instant| instant.elapsed())
     }

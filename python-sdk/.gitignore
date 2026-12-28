@@ -40,11 +40,6 @@ htmlcov/
 .tox/
 .hypothesis/
 
-# MyPy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
 # Environment variables
 .env
 .env.local
@@ -54,5 +49,5 @@ dmypy.json
 Thumbs.db
 
 # Generated proto files (we keep these but you might exclude in some setups)
-# src/protos/*_pb2.py
-# src/protos/*_pb2_grpc.py
+# src/rfq_sdk/protos/*_pb2.py
+# src/rfq_sdk/protos/*_pb2_grpc.py

@@ -45,13 +45,6 @@ class ValidationError(MarketMakerError):
         super().__init__(f"Validation error: {message}")
 
 
-class SerializationError(MarketMakerError):
-    """Raised when serialization or deserialization fails."""
-
-    def __init__(self, message: str, source: Optional[BaseException] = None):
-        super().__init__(f"Serialization error: {message}", source)
-
-
 class StreamingError(MarketMakerError):
     """Raised on streaming-specific failures (closed streams, send failures, …)."""
 
@@ -73,21 +66,12 @@ class ConfigurationError(MarketMakerError):
         super().__init__(f"Configuration error: {message}")
 
 
-class OtherError(MarketMakerError):
-    """Catch-all for errors that don't fit the more specific categories."""
-
-    def __init__(self, message: str):
-        super().__init__(f"Error: {message}")
-
-
 __all__ = [
     "MarketMakerError",
     "ConnectionError",
     "GrpcError",
     "ValidationError",
-    "SerializationError",
     "StreamingError",
     "TimeoutError",
     "ConfigurationError",
-    "OtherError",
 ]

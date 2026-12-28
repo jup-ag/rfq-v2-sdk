@@ -2,7 +2,9 @@
 
 Decoder and analysis utilities for RFQ v2 `fill_exact_in` transactions on Solana.
 
-Each decoded instruction exposes a `fill_mints` field with the resolved input, output, base, and quote mints, plus labels on all 11 `fill_exact_in` accounts — works for both direct fills and embedded fills inside any Jupiter route variant, including multi-step routes where the RFQ is one leg among many. Mints sitting in address-table lookups appear as `LookupReadonly[N]` placeholders unless an RPC URL is provided to fetch the lookup tables.
+Each decoded instruction exposes a `fill_mints` field with the resolved input, output, base, and quote mints, plus labels on all 11 `fill_exact_in` accounts — works for both direct fills and fills inside every Jupiter route instruction except the two `..._with_attestation` ones, including multi-step routes where the RFQ is one leg among many. Mints sitting in address-table lookups appear as `LookupReadonly[N]` placeholders unless an RPC URL is provided to fetch the lookup tables.
+
+A route is only decoded when the decoder knows the type of every step in it. The types come from Jupiter's published interface, a copy of which is in [`idls/aggregator.json`](idls/aggregator.json). When Jupiter adds new ones, update that file with `anchor idl fetch JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4` and add them to `enum Swap` and `enum CandidateSwap` in [`src/aggregator.rs`](src/aggregator.rs) in the same order. The interface of the RFQ program itself is in [`idls/rfq_v2.json`](idls/rfq_v2.json).
 
 ## Building the CLI
 
@@ -39,6 +41,8 @@ Verify that specific public keys only appear in fill instructions (not in unrela
 decode-tx --tx <SIGNATURE> --check <PUBKEY1> --check <PUBKEY2>
 ```
 
+The normal output is printed first, then `decode-tx` exits with status 1 if any checked key is not exclusive to a single fill instruction.
+
 ### JSON output
 
 Use `--json` for machine-readable output instead of the default human-readable table:
@@ -60,5 +64,6 @@ decode-tx --tx <SIGNATURE> --rpc-url <URL> --check <PUBKEY> --json
 | `--base64 <DATA>` | Base-64 encoded Solana transaction to decode locally |
 | `--tx <SIGNATURE>` | Transaction signature to fetch from Solana RPC |
 | `--rpc-url <URL>` | Solana RPC URL (overrides `RPC_URL` env var) |
-| `--check <PUBKEY>` | Public key to check for fill-exclusivity (repeatable) |
+| `--check <PUBKEY>` | Public key to check for fill-exclusivity (repeatable); exit status 1 if any is not exclusive |
 | `--json` | Emit JSON output |
+| `--version` | Print the version |
