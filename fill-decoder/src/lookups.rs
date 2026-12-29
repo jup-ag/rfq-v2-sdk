@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use crate::aggregator::JUPITER_PROGRAM_ID;
 use crate::error::FillDecoderError;
-use crate::transaction::DecodedMessage;
+use crate::transaction::{populate_fill, DecodedMessage};
 
 /// Solana ALT meta header size — addresses start at this byte offset.
 const LOOKUP_TABLE_META_SIZE: usize = 56;
@@ -37,9 +38,18 @@ pub fn parse_lookup_table_addresses(data: &[u8]) -> crate::Result<Vec<String>> {
 /// Replace `LookupWritable[N]` / `LookupReadonly[N]` placeholders in the
 /// decoded message with actual pubkeys, using the provided table contents.
 ///
+/// Also re-runs embedded Jupiter fill detection against the resolved accounts,
+/// so a fill whose RFQ v2 program ID lives in a lookup table is decoded once
+/// its table is resolved (and an ambiguous or decoy block revealed by a table
+/// is rejected).
+///
 /// Entries that can't be resolved (table missing, or index out of bounds)
 /// are left as their placeholder string.
 pub fn resolve_address_lookups(msg: &mut DecodedMessage, tables: &LookupTableMap) {
+    if msg.address_table_lookups.is_empty() {
+        return;
+    }
+
     let mut writable: Vec<Option<String>> = Vec::new();
     let mut readonly: Vec<Option<String>> = Vec::new();
     for lookup in &msg.address_table_lookups {
@@ -58,7 +68,9 @@ pub fn resolve_address_lookups(msg: &mut DecodedMessage, tables: &LookupTableMap
                 acct.pubkey = resolved;
             }
         }
-        if let Some(mints) = &mut ix.fill_mints {
+        if ix.program_id == JUPITER_PROGRAM_ID {
+            populate_fill(ix);
+        } else if let Some(mints) = &mut ix.fill_mints {
             if let Some(r) = resolve_placeholder(&mints.input_mint, &writable, &readonly) {
                 mints.input_mint = r;
             }

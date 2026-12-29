@@ -69,7 +69,8 @@ pub struct DecodedInstruction {
     pub data: Vec<u8>,
     /// Decoded fill + sweep analysis (present only for `fill_exact_in`).
     pub fill: Option<(FillExactInInstruction, FillAnalysis)>,
-    /// Mints involved in the fill, when resolvable from the static account list
+    /// Mints involved in the fill, populated once the fill block is identified
+    /// (may contain lookup placeholders until resolved).
     pub fill_mints: Option<FillMints>,
 }
 
@@ -117,22 +118,20 @@ pub struct DecodedTransaction {
 ///   - position 1 (`fill_authority`) must be a signer,
 ///   - position 10 (`instructions_sysvar`) must be the sysvar pubkey **OR** a
 ///     lookup-table placeholder (since the sysvar may live in an ALT).
-fn find_embedded_fill_block<F>(account_indices: &[u8], resolve: &F) -> Option<usize>
-where
-    F: Fn(u8) -> ResolvedAccount,
-{
-    for (pos, &idx) in account_indices.iter().enumerate() {
-        if resolve(idx).pubkey != RFQ_V2_PROGRAM_ID {
+fn find_embedded_fill_block(accounts: &[ResolvedAccount]) -> Option<usize> {
+    for (pos, acct) in accounts.iter().enumerate() {
+        if acct.pubkey != RFQ_V2_PROGRAM_ID {
             continue;
         }
         let block_start = pos + 1;
-        if block_start + FILL_EXACT_IN_ACCOUNT_COUNT > account_indices.len() {
+        let Some(block) = accounts.get(block_start..block_start + FILL_EXACT_IN_ACCOUNT_COUNT)
+        else {
+            continue;
+        };
+        if !block[1].is_signer {
             continue;
         }
-        if !resolve(account_indices[block_start + 1]).is_signer {
-            continue;
-        }
-        let sysvar = resolve(account_indices[block_start + 10]);
+        let sysvar = &block[10];
         let is_sysvar_or_lookup = sysvar.pubkey == INSTRUCTIONS_SYSVAR_PUBKEY
             || sysvar.pubkey.starts_with("LookupReadonly[");
         if !is_sysvar_or_lookup {
@@ -146,22 +145,90 @@ where
 /// Read base_mint / quote_mint from a labeled fill account block (positions 6
 /// and 7 in the standard `fill_exact_in` layout) and combine with the taker's
 /// side to produce a full `FillMints`.
-fn resolve_fill_mints_from_block<F>(
-    account_indices: &[u8],
-    resolve: &F,
+fn resolve_fill_mints_from_block(
+    accounts: &[ResolvedAccount],
     block_start: usize,
     taker_side: Side,
-) -> Option<FillMints>
-where
-    F: Fn(u8) -> ResolvedAccount,
-{
-    let base_idx = *account_indices.get(block_start + 6)?;
-    let quote_idx = *account_indices.get(block_start + 7)?;
+) -> Option<FillMints> {
+    let base_mint = accounts.get(block_start + 6)?.pubkey.clone();
+    let quote_mint = accounts.get(block_start + 7)?.pubkey.clone();
     Some(FillMints::from_base_quote(
-        resolve(base_idx).pubkey,
-        resolve(quote_idx).pubkey,
-        taker_side,
+        base_mint, quote_mint, taker_side,
     ))
+}
+
+/// Populate `fill`, `fill_mints`, and fill account labels from an instruction's
+/// `program_id`, `data`, and current `accounts`.
+///
+/// Called during initial message parsing and again after `resolve_address_lookups`
+/// replaces ALT placeholders with real pubkeys, so an embedded fill whose
+/// `RFQ_V2_PROGRAM_ID` lives in a lookup table is decoded once that table is
+/// resolved (and a second RFQ program or non-sysvar account revealed by a table
+/// is rejected).
+pub(crate) fn populate_fill(ix: &mut DecodedInstruction) {
+    for acct in &mut ix.accounts {
+        acct.label = None;
+    }
+
+    let is_rfq_program = ix.program_id == RFQ_V2_PROGRAM_ID;
+    let is_jupiter_program = ix.program_id == JUPITER_PROGRAM_ID;
+    let is_direct_fill = is_rfq_program && is_fill_exact_in(&ix.data);
+
+    // A fill is only trusted from the program that executes it: a direct
+    // fill_exact_in from the RFQ program, an embedded one from Jupiter.
+    let candidate = if is_direct_fill {
+        decode_fill_instruction(&ix.data)
+            .ok()
+            .and_then(|fill_ix| analyze_fill(&fill_ix).ok().map(|a| (fill_ix, a)))
+    } else if is_jupiter_program {
+        decode_jupiter_rfq_fill(&ix.data)
+    } else {
+        None
+    };
+
+    // An embedded fill needs exactly one RFQ program account and its
+    // 11-account block; otherwise the route is ambiguous or a decoy.
+    let embedded_block_start = if candidate.is_some() && !is_direct_fill {
+        let rfq_program_count = ix
+            .accounts
+            .iter()
+            .filter(|acct| acct.pubkey == RFQ_V2_PROGRAM_ID)
+            .count();
+        if rfq_program_count == 1 {
+            find_embedded_fill_block(&ix.accounts)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    ix.fill = if is_direct_fill || embedded_block_start.is_some() {
+        candidate
+    } else {
+        None
+    };
+
+    let block_start = if is_direct_fill {
+        Some(0)
+    } else {
+        embedded_block_start
+    };
+
+    ix.fill_mints = match (&ix.fill, block_start) {
+        (Some((fill_ix, _)), Some(start)) => {
+            resolve_fill_mints_from_block(&ix.accounts, start, fill_ix.taker_side)
+        }
+        _ => None,
+    };
+
+    if let Some(start) = block_start {
+        for (offset, label) in FILL_ACCOUNT_LABELS.iter().enumerate() {
+            if let Some(acct) = ix.accounts.get_mut(start + offset) {
+                acct.label = Some((*label).to_string());
+            }
+        }
+    }
 }
 
 /// Read Solana's compact-u16 variable-length encoding.
@@ -401,85 +468,24 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
                 format!("Unknown(index={})", raw.program_id_index)
             };
 
-            let is_rfq_program = program_id == RFQ_V2_PROGRAM_ID;
-            let is_jupiter_program = program_id == JUPITER_PROGRAM_ID;
-            let is_direct_fill = is_rfq_program && is_fill_exact_in(&raw.data);
-
-            // A fill is only trusted from the program that executes it: a direct
-            // fill_exact_in from the RFQ program, an embedded one from Jupiter.
-            let fill = if is_direct_fill {
-                decode_fill_instruction(&raw.data)
-                    .ok()
-                    .and_then(|ix| analyze_fill(&ix).ok().map(|a| (ix, a)))
-            } else if is_jupiter_program {
-                decode_jupiter_rfq_fill(&raw.data)
-            } else {
-                None
-            };
-
-            // An embedded fill needs exactly one RFQ program account and its
-            // 11-account block; otherwise the route is ambiguous or a decoy.
-            let rfq_program_count = raw
-                .account_indices
-                .iter()
-                .filter(|&&idx| resolve(idx).pubkey == RFQ_V2_PROGRAM_ID)
-                .count();
-            let embedded_block_start =
-                if fill.is_some() && !is_direct_fill && rfq_program_count == 1 {
-                    find_embedded_fill_block(&raw.account_indices, &resolve)
-                } else {
-                    None
-                };
-            let fill = if is_direct_fill || embedded_block_start.is_some() {
-                fill
-            } else {
-                None
-            };
-
-            let fill_mints = fill.as_ref().and_then(|(fill_ix, _)| {
-                let block_start = if is_direct_fill {
-                    Some(0)
-                } else {
-                    embedded_block_start
-                };
-                resolve_fill_mints_from_block(
-                    &raw.account_indices,
-                    &resolve,
-                    block_start?,
-                    fill_ix.taker_side,
-                )
-            });
-
             let accounts: Vec<ResolvedAccount> = raw
                 .account_indices
                 .iter()
-                .enumerate()
-                .map(|(pos, &idx)| {
-                    let mut acct = resolve(idx);
-                    // Direct fill: standard 11-account layout starts at position 0.
-                    if is_direct_fill && pos < FILL_ACCOUNT_LABELS.len() {
-                        acct.label = Some(FILL_ACCOUNT_LABELS[pos].to_string());
-                    }
-                    // Embedded fill: 11-account block starts at embedded_block_start.
-                    if let Some(start) = embedded_block_start {
-                        if pos >= start && pos < start + FILL_EXACT_IN_ACCOUNT_COUNT {
-                            acct.label = Some(FILL_ACCOUNT_LABELS[pos - start].to_string());
-                        }
-                    }
-                    acct
-                })
+                .map(|&idx| resolve(idx))
                 .collect();
 
-            DecodedInstruction {
+            let mut ix = DecodedInstruction {
                 instruction_index: ix_idx,
                 program_id_index: raw.program_id_index,
                 program_id,
                 account_indices: raw.account_indices,
                 accounts,
                 data: raw.data,
-                fill,
-                fill_mints,
-            }
+                fill: None,
+                fill_mints: None,
+            };
+            populate_fill(&mut ix);
+            ix
         })
         .collect();
 
