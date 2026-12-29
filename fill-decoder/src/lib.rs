@@ -1122,6 +1122,27 @@ mod tests {
     }
 
     #[test]
+    fn test_direct_fill_with_quote_mint_behind_lookup_table() {
+        let mut accounts = rfq_block_accounts()[1..].to_vec();
+        accounts[7] = 12; // LookupReadonly[0]
+        let data = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 100)]);
+        let table_key = [0xFF; 32];
+        let tx = v0_tx(
+            [2, 1, 6],
+            &jupiter_keys(),
+            &[(10, accounts, data)],
+            &[(table_key, &[], &[0])],
+        );
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+        let tables = lookup_table_map(&[(table_key, &["our mint"])]);
+        resolve_address_lookups(&mut message, &tables);
+
+        let mints = message.instructions[0].fill_mints.as_ref().unwrap();
+        assert_eq!(mints.quote_mint, "our mint");
+        assert_eq!(mints.input_mint, "our mint"); // the taker buys base
+    }
+
+    #[test]
     fn test_decoy_block_behind_lookup_program_is_ignored() {
         // Static keys omit RFQ_V2_PROGRAM_ID: 0 taker, 1 maker auth, 2..=5 writable,
         // 6 base mint, 7 quote mint, 8 token program, 9 sysvar, 10 Jupiter.

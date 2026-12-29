@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use crate::aggregator::JUPITER_PROGRAM_ID;
 use crate::error::FillDecoderError;
 use crate::transaction::{populate_fill, DecodedMessage};
 
@@ -38,10 +37,9 @@ pub fn parse_lookup_table_addresses(data: &[u8]) -> crate::Result<Vec<String>> {
 /// Replace `LookupWritable[N]` / `LookupReadonly[N]` placeholders in the
 /// decoded message with actual pubkeys, using the provided table contents.
 ///
-/// Also re-runs embedded Jupiter fill detection against the resolved accounts,
-/// so a fill whose RFQ v2 program ID lives in a lookup table is decoded once
-/// its table is resolved (and an ambiguous or decoy block revealed by a table
-/// is rejected).
+/// Also re-runs fill detection against the resolved accounts, so a fill whose
+/// RFQ v2 program ID lives in a lookup table is decoded once its table is
+/// resolved (and an ambiguous or decoy block revealed by a table is rejected).
 ///
 /// Entries that can't be resolved (table missing, or index out of bounds)
 /// are left as their placeholder string.
@@ -68,22 +66,7 @@ pub fn resolve_address_lookups(msg: &mut DecodedMessage, tables: &LookupTableMap
                 acct.pubkey = resolved;
             }
         }
-        if ix.program_id == JUPITER_PROGRAM_ID {
-            populate_fill(ix);
-        } else if let Some(mints) = &mut ix.fill_mints {
-            if let Some(r) = resolve_placeholder(&mints.input_mint, &writable, &readonly) {
-                mints.input_mint = r;
-            }
-            if let Some(r) = resolve_placeholder(&mints.output_mint, &writable, &readonly) {
-                mints.output_mint = r;
-            }
-            if let Some(r) = resolve_placeholder(&mints.base_mint, &writable, &readonly) {
-                mints.base_mint = r;
-            }
-            if let Some(r) = resolve_placeholder(&mints.quote_mint, &writable, &readonly) {
-                mints.quote_mint = r;
-            }
-        }
+        populate_fill(ix);
     }
 }
 
