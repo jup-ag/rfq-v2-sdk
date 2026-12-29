@@ -43,6 +43,8 @@ decode-tx --tx <SIGNATURE> --check <PUBKEY1> --check <PUBKEY2>
 
 The normal output is printed first, then `decode-tx` exits with status 1 if any checked key is not exclusive to a single fill instruction.
 
+No key counts as exclusive while an account is still a `LookupReadonly[N]` or `LookupWritable[N]` placeholder, because it can hide a second fill. So a transaction with lookup tables needs an RPC URL here, and a bot that uses the library has to call `resolve_address_lookups` before `check_fill_exclusivity`.
+
 ### JSON output
 
 Use `--json` for machine-readable output instead of the default human-readable table:

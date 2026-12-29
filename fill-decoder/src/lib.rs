@@ -279,24 +279,25 @@ mod tests {
 
     #[test]
     fn test_fill_exclusivity_real_tx() {
-        let tx = decode_transaction_base64(REAL_TX2_BASE64).unwrap();
-        let msg = &tx.message;
+        let mut msg = decode_transaction_base64(REAL_TX2_BASE64).unwrap().message;
 
         // Maker accounts from the fill_exact_in (positions 4 and 5 in the IDL):
         let maker_base = "FmQGEXvc2houbBgw1HVPYf7gA6JBxzhCMUQWK1tky7B9";
         let maker_quote = "FUU2uSdMnTVcZWesD5Fen8AJUs7mSMdnM6qKMUCnqVw6";
         let fill_authority = "917Yp1mesMs14d32kDwH4uNocdhuB67QzzaYKezkjy4B";
 
-        // Each maker account should appear exclusively in the fill instruction.
-        let report = check_fill_exclusivity(msg, maker_base);
-        assert!(report.is_exclusive(), "maker_base: {}", report);
-        assert_eq!(report.fill_instruction_indices, vec![2]);
-
-        let report = check_fill_exclusivity(msg, maker_quote);
-        assert!(report.is_exclusive(), "maker_quote: {}", report);
-
-        let report = check_fill_exclusivity(msg, fill_authority);
-        assert!(report.is_exclusive(), "fill_authority: {}", report);
+        // The transaction uses the entries 0, 2, 20 and 40 of its table. As long as one of them is
+        // unknown, it can hide a second fill.
+        let table = msg.address_table_lookups[0].account_key.clone();
+        for (known_entries, exclusive) in [(0, false), (40, false), (41, true)] {
+            let entries = vec!["11111111111111111111111111111111".to_string(); known_entries];
+            resolve_address_lookups(&mut msg, &LookupTableMap::from([(table.clone(), entries)]));
+            for key in [maker_base, maker_quote, fill_authority] {
+                let report = check_fill_exclusivity(&msg, key);
+                assert_eq!(report.is_exclusive(), exclusive, "{report}");
+                assert_eq!(report.fill_instruction_indices, vec![2]);
+            }
+        }
     }
 
     #[test]
@@ -705,6 +706,7 @@ mod tests {
             pubkey: TEST_MAKER_AUTH.to_string(),
             fill_instruction_indices: vec![0, 1],
             non_fill_instruction_indices: vec![],
+            has_unresolved_accounts: false,
         };
         assert!(!report.is_exclusive());
     }
@@ -1196,6 +1198,7 @@ mod tests {
 
         let mut message = decode_transaction_bytes(&tx).unwrap().message;
         assert!(message.instructions[0].fill.is_some());
+        assert!(!check_fill_exclusivity(&message, TEST_MAKER_AUTH).is_exclusive());
 
         let tables = lookup_table_map(&[(table_key, &[RFQ_V2_PROGRAM_ID])]);
         resolve_address_lookups(&mut message, &tables);

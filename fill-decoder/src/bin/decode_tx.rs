@@ -249,6 +249,7 @@ fn exclusivity_to_json(report: &fill_decoder::ExclusivityReport) -> serde_json::
         "is_exclusive": report.is_exclusive(),
         "fill_instruction_indices": report.fill_instruction_indices,
         "non_fill_instruction_indices": report.non_fill_instruction_indices,
+        "has_unresolved_accounts": report.has_unresolved_accounts,
     })
 }
 
@@ -371,6 +372,10 @@ async fn main() {
     if cli.json {
         let json = tx_to_json(&tx, &exclusivity);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
+        // The Python example logs this as the reason why it does not sign
+        for report in exclusivity.iter().filter(|r| !r.is_exclusive()) {
+            eprintln!("{report}");
+        }
     } else {
         println!("{tx}");
 
