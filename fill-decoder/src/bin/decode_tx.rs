@@ -91,7 +91,7 @@ async fn fetch_transaction_base64(rpc_url: &str, signature: &str) -> Result<Stri
             signature,
             {
                 "encoding": "base64",
-                "maxSupportedTransactionVersion": 0
+                "maxSupportedTransactionVersion": 1
             }
         ]),
     };

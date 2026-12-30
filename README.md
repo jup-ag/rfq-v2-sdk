@@ -40,6 +40,11 @@ signing a swap on the previous one. Quotes older than 30 seconds do not count, a
 for more than its volume. The examples then sign only your own signature slot. The checks use
 [`fill-decoder`](fill-decoder) (the Python example calls its `decode-tx` CLI).
 
+Swaps are version 0 transactions today, and they can become version 1 transactions (first byte `0x81`,
+signatures at the end, no lookup tables). Both examples sign both. Check that your own bot does too: in
+Rust, reading version 1 takes `solana-sdk` 4.1 with `wincode`, because `bincode` cannot do it, and in
+Python it takes `solders` 0.29, which needs Python 3.10.
+
 What to know before you run them with real money:
 
 - The volume is counted per side of a quote, not per price level. Many small swaps can together take
@@ -98,7 +103,7 @@ cd rust-sdk
 cargo run --example production_streaming
 ```
 
-**Requirements:** Rust 1.88+, Tokio runtime
+**Requirements:** Rust 1.88+ (the example needs 1.89+), Tokio runtime
 
 ---
 

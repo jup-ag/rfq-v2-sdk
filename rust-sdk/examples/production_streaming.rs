@@ -490,7 +490,7 @@ async fn process_and_sign_transaction(
 
     let maker = keypair.pubkey();
     let mut transaction: VersionedTransaction =
-        bincode::deserialize(&BASE64_STANDARD.decode(unsigned_tx_base64)?)?;
+        wincode::deserialize(&BASE64_STANDARD.decode(unsigned_tx_base64)?)?;
     let required = usize::from(transaction.message.header().num_required_signatures);
     let slot = transaction
         .message
@@ -512,7 +512,7 @@ async fn process_and_sign_transaction(
     )?;
     *signature = keypair.sign_message(&transaction.message.serialize());
 
-    let signed_tx_base64 = BASE64_STANDARD.encode(bincode::serialize(&transaction)?);
+    let signed_tx_base64 = BASE64_STANDARD.encode(wincode::serialize(&transaction)?);
     info!("Transaction verified, signed and encoded successfully");
 
     Ok(signed_tx_base64)
@@ -1043,7 +1043,7 @@ mod tests {
     use solana_sdk::{
         hash::Hash,
         instruction::{AccountMeta, Instruction},
-        message::{v0, AddressLookupTableAccount, VersionedMessage},
+        message::{v0, v1, AddressLookupTableAccount, VersionedMessage},
         pubkey::Pubkey,
         signature::Signature,
     };
@@ -1434,6 +1434,7 @@ mod tests {
         lots: u64,
         lot_size: u64,
         fills: usize,
+        v1: bool,
     }
 
     impl Swap {
@@ -1450,6 +1451,7 @@ mod tests {
                 lots: 2000,
                 lot_size: 1_000_000,
                 fills: 1,
+                v1: false,
             }
         }
 
@@ -1485,14 +1487,21 @@ mod tests {
                 data,
             };
             let instructions = vec![fill; self.fills];
-            let message =
-                v0::Message::try_compile(&self.payer, &instructions, tables, Hash::default())
-                    .unwrap();
+            let (payer, hash) = (&self.payer, Hash::default());
+            let message = if self.v1 {
+                let limits = v1::TransactionConfig::default();
+                let message =
+                    v1::Message::try_compile_with_config(payer, &instructions, hash, limits);
+                VersionedMessage::V1(message.unwrap())
+            } else {
+                let message = v0::Message::try_compile(payer, &instructions, tables, hash);
+                VersionedMessage::V0(message.unwrap())
+            };
             let transaction = VersionedTransaction {
                 signatures: vec![Signature::default(); 2],
-                message: VersionedMessage::V0(message),
+                message,
             };
-            BASE64_STANDARD.encode(bincode::serialize(&transaction).unwrap())
+            BASE64_STANDARD.encode(wincode::serialize(&transaction).unwrap())
         }
     }
 
@@ -1513,6 +1522,12 @@ mod tests {
     /// Runs the real signing function; every refusal below would otherwise move our money.
     #[tokio::test]
     async fn signs_only_our_slot_and_only_a_fill_of_our_live_quote() {
+        for v1 in [false, true] {
+            signs_only_good_swaps(v1).await;
+        }
+    }
+
+    async fn signs_only_good_swaps(v1: bool) {
         let (quote, keypair) = (sol_quote(), Keypair::new());
         let us = keypair.pubkey();
         let (books, http) = (LiveBooks::default(), reqwest::Client::new());
@@ -1522,7 +1537,10 @@ mod tests {
             async move { process_and_sign_transaction("id", &tx, keypair, books, http, "").await }
         };
 
-        let buy = Swap::buy(us);
+        let buy = Swap {
+            v1,
+            ..Swap::buy(us)
+        };
         let sell = Swap {
             side: Side::Ask,
             px_ticks: 99_979, // 1 bp above our bid
@@ -1534,7 +1552,8 @@ mod tests {
         set_live_book(&books, LiveBook::from_quote(&quote));
         for good in [buy, sell] {
             let signed = BASE64_STANDARD.decode(sign(good).await.unwrap()).unwrap();
-            let signed: VersionedTransaction = bincode::deserialize(&signed).unwrap();
+            let signed: VersionedTransaction = wincode::deserialize(&signed).unwrap();
+            assert_eq!(matches!(signed.message, VersionedMessage::V1(_)), v1);
             assert_eq!(signed.signatures[0], Signature::default());
             assert!(signed.signatures[1].verify(us.as_ref(), &signed.message.serialize()));
 

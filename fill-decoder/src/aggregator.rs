@@ -17,6 +17,8 @@ const ROUTE_V2: [u8; 8] = [187, 100, 250, 204, 49, 196, 175, 20];
 const EXACT_OUT_ROUTE_V2: [u8; 8] = [157, 138, 184, 82, 21, 244, 243, 36];
 const SHARED_ACCOUNTS_ROUTE_V2: [u8; 8] = [209, 152, 83, 147, 124, 254, 216, 233];
 const SHARED_ACCOUNTS_EXACT_OUT_ROUTE_V2: [u8; 8] = [53, 96, 229, 202, 216, 187, 250, 24];
+const ROUTE_WITH_ATTESTATION: [u8; 8] = [160, 117, 44, 52, 220, 77, 81, 64];
+const SHARED_ACCOUNTS_ROUTE_WITH_ATTESTATION: [u8; 8] = [37, 46, 249, 126, 201, 162, 56, 202];
 
 // Lenient: ignores trailing bytes. `borsh::from_slice` errors on them, but
 // Jupiter routes append a `RemainingAccountsInfo` after the args.
@@ -702,7 +704,7 @@ impl From<RoutePlanStep> for RoutePlanStepV2 {
     }
 }
 
-// The ten route variants that we read share three wire layouts. `deser` ignores trailing
+// The twelve route variants share three wire layouts. `deser` ignores trailing
 // bytes, and `shared_accounts_*` only prefixes a `u8` id, so one struct per
 // layout covers them all. Exact-out variants put an out_amount where exact-in
 // puts in_amount — same width, different meaning (see `RouteShape::exact_in`).
@@ -728,7 +730,7 @@ struct V1LedgerArgs {
     platform_fee_bps: u8,
 }
 
-/// All four v2 variants: fixed prefix, `route_plan` last.
+/// All v2 variants: fixed prefix, then `route_plan`; `*_with_attestation` adds 74 bytes.
 #[derive(BorshDeserialize)]
 #[allow(dead_code)]
 struct V2Args {
@@ -766,6 +768,8 @@ fn route_shape(disc: [u8; 8]) -> Option<RouteShape> {
         EXACT_OUT_ROUTE_V2 => (false, true, false, false),
         SHARED_ACCOUNTS_ROUTE_V2 => (true, true, false, true),
         SHARED_ACCOUNTS_EXACT_OUT_ROUTE_V2 => (true, true, false, false),
+        ROUTE_WITH_ATTESTATION => (false, true, false, true),
+        SHARED_ACCOUNTS_ROUTE_WITH_ATTESTATION => (true, true, false, true),
         _ => return None,
     };
     Some(RouteShape {
