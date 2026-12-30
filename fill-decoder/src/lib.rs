@@ -693,10 +693,129 @@ mod tests {
         let v0 = with_version(message_at, 0x80).unwrap();
         assert_eq!(v0.message.version, MessageVersion::V0);
 
-        // The version 1 format has its version in front of the whole transaction.
-        for (at, version) in [(0, 0x81), (message_at, 0x81), (message_at, 0xff)] {
+        // From version 1 on, the version is in front of the whole transaction.
+        for (at, version) in [(0, 0x82), (message_at, 0x81), (message_at, 0xff)] {
             let error = with_version(at, version).unwrap_err().to_string();
             assert!(error.contains("version"), "{error}");
+        }
+    }
+
+    /// REAL_TX2, compiled as version 1 by the solana-message crate, with a value for every limit.
+    const REAL_TX2_V1_BASE64: &str = "gQIBCB8AAABI0gRngNjo/SnDPA3z2XzUD89lQi/NIq+aEwSiroYlxwEOlpqbn6o1WGX58rhcgyGCXxlktpgH48SglEn4D+qHMP925OZXuYs7KeNtt4l2ZxOIK5brFJs10C+Ch1IoaZCGuBUcSuK7MsL46Rq7SF73MJU6iH4VgY7kkimLpn16IMmxzKYWSLVNPABGemoRh2IC5+qc8Z1IcIQ2SWE0dbX3lX3XDN1sPYOMmaxV5QajzizK3Ud8JdMKkPML/GYipWTOIdtjecj/osn4Wsppt6OzLN+qBRRBwfnZU+16g1g0LNZ0BHnVW/IxwG7udMVuzmgVB/2xst6j9I5RArHNola8E48Gp9UXGHvRZjXa1ARV/cLAwSTGjyFWdaXbustfCAAAAAbd9uHXZaGT2cvhRs7reawctIXtX1s3kTqM9YV+/wCpCeTUjwGeOKmNaN8QhVjkQuAyPqrOdqWbR2vIsdN/sy4K8cNDIYjKOmNRNaE6GJUazr0p5qwu7Tj5Hm3Rsjs8V4ZWiomhcdC/c2uqcDy53gWmTl7EOTkZK8F8/G7bcHN7tD/6J/XX9kp0wJsfKVh53ksJqzbfyd1RSzIap7OM5ejG+nrzvtutOj1l82qryXQxsbvkwtL24OR8pgIDRS9dYYgTAAAAAAAAwFwVAAAAAAQAAAQABhdYAAACAwsNCAgGDAYJAAECAwUECw0ICAcKu2T6zDHErxQACT0AAAAAANg0DAAAAAAAMgAAAAAAAQAAAHgBLAAAAJVunWkAAAAAAQAAAAAAAABAQg8AAAAAAAEAAAA2DQMAAAAAAOgDAAAAAAAAECcAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn test_version_1_tells_the_same_as_version_0() {
+        let mut v0 = decode_transaction_base64(REAL_TX2_BASE64).unwrap().message;
+        let mut table = vec![String::new(); 41];
+        table[0] = "D8cy77BBepLMngZx6ZukaTff5hCt1HrWyKk3Hnd9oitf".to_string();
+        table[2] = "jitodontfront1111111111111111JustUseJupiter".to_string();
+        table[20] = TEST_TOKEN_PROGRAM.to_string();
+        table[40] = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_string();
+        let table_key = v0.address_table_lookups[0].account_key.clone();
+        resolve_address_lookups(&mut v0, &LookupTableMap::from([(table_key, table)]));
+
+        let v1 = decode_transaction_base64(REAL_TX2_V1_BASE64)
+            .unwrap()
+            .message;
+        assert_eq!(v1.version, MessageVersion::V1);
+        assert_eq!(v1.recent_blockhash, v0.recent_blockhash);
+        assert!(check_fill_exclusivity(&v1, TEST_MAKER_AUTH).is_exclusive());
+
+        let [v0, v1] = [v0, v1].map(|message| {
+            let mut instructions = message.instructions.into_iter();
+            let ix = instructions.find(|ix| ix.fill.is_some()).unwrap();
+            let accounts = ix.accounts.into_iter();
+            let accounts = accounts.map(|a| (a.pubkey, a.is_signer, a.is_writable, a.label));
+            (ix.data, ix.fill_mints, accounts.collect::<Vec<_>>())
+        });
+        assert_eq!(v1, v0);
+    }
+
+    /// Serialize a version 1 transaction that sets only the compute unit limit.
+    fn v1_tx(header: [u8; 3], keys: &[[u8; 32]], ixs: &[(u8, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+        let mut tx = vec![0x81];
+        tx.extend_from_slice(&header);
+        tx.extend_from_slice(&0b100u32.to_le_bytes());
+        tx.extend_from_slice(&[0u8; 32]); // blockhash
+        tx.extend_from_slice(&[ixs.len() as u8, keys.len() as u8]);
+        keys.iter().for_each(|k| tx.extend_from_slice(k));
+        tx.extend_from_slice(&1_400_000u32.to_le_bytes());
+        for (program, accounts, data) in ixs {
+            tx.extend_from_slice(&[*program, accounts.len() as u8]);
+            tx.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        }
+        for (_, accounts, data) in ixs {
+            tx.extend_from_slice(accounts);
+            tx.extend_from_slice(data);
+        }
+        for signer in 1..=header[0] {
+            tx.extend_from_slice(&[signer; 64]);
+        }
+        tx
+    }
+
+    #[test]
+    fn test_version_1_with_several_instructions_and_signatures() {
+        let route = route_v2_data(&[rfq_route_step()], &[]);
+        let ixs = [
+            (8, vec![], vec![]),
+            (11, rfq_block_accounts(), route),
+            (8, vec![4, 2, 1], vec![3; 9]),
+        ];
+        let v1 = v1_tx([2, 1, 6], &jupiter_keys(), &ixs);
+        let v1 = decode_transaction_bytes(&v1).unwrap();
+        let signatures = [[1; 64], [2; 64]].map(|s| bs58::encode(s).into_string());
+        assert_eq!(v1.signatures, signatures);
+
+        let legacy = legacy_tx([2, 1, 6], &jupiter_keys(), &ixs);
+        let legacy = decode_transaction_bytes(&legacy).unwrap().message;
+        let text =
+            |message: &DecodedMessage| message.to_string().split_once('\n').unwrap().1.to_string();
+        assert_eq!(text(&v1.message), text(&legacy)); // all but the version
+
+        let report = check_fill_exclusivity(&v1.message, TEST_MAKER_AUTH);
+        assert_eq!(report.fill_instruction_indices, vec![1]);
+        assert_eq!(report.non_fill_instruction_indices, vec![2]);
+    }
+
+    #[test]
+    fn test_broken_version_1_transactions_are_refused() {
+        let with = |program: u8, accounts: Vec<u8>| {
+            let route = route_v2_data(&[rfq_route_step()], &[]);
+            v1_tx([2, 1, 6], &jupiter_keys(), &[(program, accounts, route)])
+        };
+        let good = with(11, rfq_block_accounts());
+        assert!(decode_transaction_bytes(&good).is_ok());
+        for len in 0..good.len() {
+            assert!(decode_transaction_bytes(&good[..len]).is_err(), "{len}");
+        }
+
+        // An unknown limit, and each half of the priority fee
+        for config in [0b100100, 0b101, 0b110] {
+            let mut tx = good.clone();
+            tx[4] = config;
+            let error = decode_transaction_bytes(&tx).unwrap_err().to_string();
+            assert!(error.contains("config"), "{error}");
+        }
+
+        // Code without version 1 support could read another message out of these
+        let mut unsigned = good.clone();
+        unsigned[1] = 0;
+        let mut large = good.clone();
+        large.resize(4096, 0);
+        assert!(decode_transaction_bytes(&large).is_ok());
+        large.push(0);
+        for tx in [unsigned, large] {
+            let error = decode_transaction_bytes(&tx).unwrap_err().to_string();
+            assert!(error.contains("too large or has no signer"), "{error}");
+        }
+
+        // There is no lookup table where key 12 could come from
+        let mut accounts = rfq_block_accounts();
+        accounts[11] = 12;
+        for tx in [with(12, rfq_block_accounts()), with(11, accounts)] {
+            let error = decode_transaction_bytes(&tx).unwrap_err().to_string();
+            assert!(error.contains("index"), "{error}");
         }
     }
 
@@ -904,10 +1023,14 @@ mod tests {
         // `*_with_token_ledger` leaves out the amount, 8 of the last 19 bytes.
         let ledger = [&v1[..v1.len() - 19], &[0; 11]].concat();
         // Every `shared_accounts_*` instruction has an id behind its discriminator.
+        // `*_with_attestation` has 74 more bytes at the end.
+        let attested = [&v2[..], &[0xff; 74]].concat();
         for (start, route, lots) in [
             (&[193, 32, 155, 51, 65, 214, 156, 129, 1][..], &v1, 100), // shared_accounts_route
             (&[209, 152, 83, 147, 124, 254, 216, 233, 1], &v2, 100),   // shared_accounts_route_v2
-            (&[208, 51, 239, 151, 123, 43, 237, 92], &v1, 0),          // exact_out_route
+            (&[160, 117, 44, 52, 220, 77, 81, 64], &attested, 100),    // route_with_attestation
+            (&[37, 46, 249, 126, 201, 162, 56, 202, 1], &attested, 100), // shared_accounts_route_with_..
+            (&[208, 51, 239, 151, 123, 43, 237, 92], &v1, 0),            // exact_out_route
             (&[176, 209, 105, 168, 154, 125, 69, 62, 1], &v1, 0), // shared_accounts_exact_out_route
             (&[157, 138, 184, 82, 21, 244, 243, 36], &v2, 0),     // exact_out_route_v2
             (&[53, 96, 229, 202, 216, 187, 250, 24, 1], &v2, 0), // shared_accounts_exact_out_route_v2

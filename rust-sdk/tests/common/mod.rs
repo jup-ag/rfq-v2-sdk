@@ -69,7 +69,7 @@ pub fn sign_transaction(
     keypair: &Keypair,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let tx_bytes = BASE64_STANDARD.decode(unsigned_tx_base64)?;
-    let mut tx: VersionedTransaction = bincode::deserialize(&tx_bytes)?;
+    let mut tx: VersionedTransaction = wincode::deserialize(&tx_bytes)?;
 
     let account_keys = tx.message.static_account_keys();
     let taker_pubkey = keypair.pubkey();
@@ -86,5 +86,5 @@ pub fn sign_transaction(
     let signature = keypair.sign_message(&tx.message.serialize());
     tx.signatures[signer_index] = signature;
 
-    Ok(BASE64_STANDARD.encode(bincode::serialize(&tx)?))
+    Ok(BASE64_STANDARD.encode(wincode::serialize(&tx)?))
 }

@@ -1,4 +1,4 @@
-//! Transaction and message decoding for Solana V0 / Legacy transactions.
+//! Transaction and message decoding for Solana Legacy, V0 and V1 transactions.
 
 use crate::aggregator::{decode_jupiter_rfq_fill, JUPITER_PROGRAM_ID};
 use crate::analysis::analyze_fill;
@@ -12,11 +12,16 @@ use crate::types::{FillAnalysis, FillExactInInstruction, FillMints, Side};
 /// Solana sysvar pubkey: `Sysvar1nstructions1111111111111111111111111`.
 const INSTRUCTIONS_SYSVAR_PUBKEY: &str = "Sysvar1nstructions1111111111111111111111111";
 
+/// First byte of a version 1 transaction (SIMD-0385).
+const V1_PREFIX: u8 = 0x81;
+const V1_MAX_SIZE: usize = 4096;
+
 /// Solana message version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageVersion {
     Legacy,
     V0,
+    V1,
 }
 
 impl std::fmt::Display for MessageVersion {
@@ -24,6 +29,7 @@ impl std::fmt::Display for MessageVersion {
         match self {
             Self::Legacy => write!(f, "Legacy"),
             Self::V0 => write!(f, "V0"),
+            Self::V1 => write!(f, "V1"),
         }
     }
 }
@@ -96,7 +102,7 @@ pub struct DecodedMessage {
     pub recent_blockhash: String,
     /// All instructions in order.
     pub instructions: Vec<DecodedInstruction>,
-    /// V0 address-table lookups (empty for Legacy).
+    /// V0 address-table lookups (empty for Legacy and V1).
     pub address_table_lookups: Vec<AddressTableLookup>,
 }
 
@@ -299,23 +305,32 @@ pub fn decode_transaction_base64(input: &str) -> crate::Result<DecodedTransactio
 pub fn decode_transaction_bytes(data: &[u8]) -> crate::Result<DecodedTransaction> {
     let mut offset = 0;
 
-    // Version 1 starts with its version, the formats before it with the number of signatures.
-    if data.first().is_some_and(|first| first & 0x80 != 0) {
-        return Err(FillDecoderError::other("unsupported transaction version"));
-    }
-    let num_sigs = read_compact_u16(data, &mut offset)? as usize;
-    let mut signatures = Vec::with_capacity(num_sigs);
-    for _ in 0..num_sigs {
-        let sig: [u8; 64] = read_bytes_fixed(data, &mut offset)?;
-        signatures.push(bs58::encode(&sig).into_string());
-    }
-
-    let message = parse_message(data, &mut offset)?;
+    // From version 1 on, a transaction starts with its version and ends with its signatures. The
+    // formats before it start with the number of signatures.
+    let (signatures, message) = match data.first() {
+        Some(&V1_PREFIX) => {
+            let message = parse_v1_message(data, &mut offset)?;
+            let num_sigs = message.header.num_required_signatures as usize;
+            (read_signatures(data, &mut offset, num_sigs)?, message)
+        }
+        Some(0x80..) => return Err(FillDecoderError::other("unsupported transaction version")),
+        _ => {
+            let num_sigs = read_compact_u16(data, &mut offset)? as usize;
+            let signatures = read_signatures(data, &mut offset, num_sigs)?;
+            (signatures, parse_message(data, &mut offset)?)
+        }
+    };
 
     Ok(DecodedTransaction {
         signatures,
         message,
     })
+}
+
+fn read_signatures(data: &[u8], offset: &mut usize, count: usize) -> crate::Result<Vec<String>> {
+    (0..count)
+        .map(|_| Ok(bs58::encode(read_bytes_fixed::<64>(data, offset)?).into_string()))
+        .collect()
 }
 
 /// Raw intermediate instruction before account resolution.
@@ -347,16 +362,7 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
         _ => MessageVersion::Legacy,
     };
 
-    // Header
-    let num_required_signatures = read_u8(data, offset)?;
-    let num_readonly_signed = read_u8(data, offset)?;
-    let num_readonly_unsigned = read_u8(data, offset)?;
-
-    let header = MessageHeader {
-        num_required_signatures,
-        num_readonly_signed_accounts: num_readonly_signed,
-        num_readonly_unsigned_accounts: num_readonly_unsigned,
-    };
+    let header = read_header(data, offset)?;
 
     // Static account keys
     let num_static = read_compact_u16(data, offset)? as usize;
@@ -411,6 +417,92 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
         }
     }
 
+    Ok(build_message(
+        version,
+        header,
+        &static_keys,
+        blockhash,
+        raw_ixs,
+        raw_lookups,
+    ))
+}
+
+fn read_header(data: &[u8], offset: &mut usize) -> crate::Result<MessageHeader> {
+    Ok(MessageHeader {
+        num_required_signatures: read_u8(data, offset)?,
+        num_readonly_signed_accounts: read_u8(data, offset)?,
+        num_readonly_unsigned_accounts: read_u8(data, offset)?,
+    })
+}
+
+fn parse_v1_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessage> {
+    *offset += 1; // the version
+    let header = read_header(data, offset)?;
+    // Code without version 1 support takes the first two bytes for the number of signatures (1 if
+    // there is no signer, else at least 129, or 8 KB) and would sign a message that follows them.
+    if header.num_required_signatures == 0 || data.len() > V1_MAX_SIZE {
+        return Err(FillDecoderError::other(
+            "version 1 transaction is too large or has no signer",
+        ));
+    }
+
+    // Bits 0 and 1 are the priority fee, bits 2 to 4 are one limit each. The length of an unknown
+    // value is unknown too, so nothing behind it could be read.
+    let config_mask = u32::from_le_bytes(read_bytes_fixed(data, offset)?);
+    if config_mask > 0b11111 || matches!(config_mask & 0b11, 0b01 | 0b10) {
+        return Err(FillDecoderError::other("unknown transaction config"));
+    }
+
+    let blockhash: [u8; 32] = read_bytes_fixed(data, offset)?;
+    let num_ixs = read_u8(data, offset)?;
+    let num_keys = read_u8(data, offset)?;
+    let keys = (0..num_keys)
+        .map(|_| read_bytes_fixed(data, offset))
+        .collect::<crate::Result<Vec<[u8; 32]>>>()?;
+    read_bytes_vec(data, offset, 4 * config_mask.count_ones() as usize)?;
+
+    // All instruction headers come before the accounts and data of the first instruction
+    let ix_headers = (0..num_ixs)
+        .map(|_| read_bytes_fixed(data, offset))
+        .collect::<crate::Result<Vec<[u8; 4]>>>()?;
+    let mut raw_ixs = Vec::with_capacity(ix_headers.len());
+    for [program_id_index, num_accounts, len_low, len_high] in ix_headers {
+        let account_indices = read_bytes_vec(data, offset, num_accounts as usize)?;
+        let data_len = u16::from_le_bytes([len_low, len_high]);
+        let ix_data = read_bytes_vec(data, offset, data_len as usize)?;
+        // There are no lookup tables, so every index has to be one of the keys
+        if program_id_index >= num_keys || account_indices.iter().any(|&index| index >= num_keys) {
+            return Err(FillDecoderError::other("account index out of range"));
+        }
+        raw_ixs.push(RawInstruction {
+            program_id_index,
+            account_indices,
+            data: ix_data,
+        });
+    }
+
+    Ok(build_message(
+        MessageVersion::V1,
+        header,
+        &keys,
+        blockhash,
+        raw_ixs,
+        vec![],
+    ))
+}
+
+fn build_message(
+    version: MessageVersion,
+    header: MessageHeader,
+    static_keys: &[[u8; 32]],
+    blockhash: [u8; 32],
+    raw_ixs: Vec<RawInstruction>,
+    raw_lookups: Vec<RawLookup>,
+) -> DecodedMessage {
+    let num_static = static_keys.len();
+    let num_required_signatures = header.num_required_signatures;
+    let num_readonly_signed = header.num_readonly_signed_accounts;
+    let num_readonly_unsigned = header.num_readonly_unsigned_accounts;
     let total_writable_lookups: usize = raw_lookups.iter().map(|l| l.writable_indexes.len()).sum();
     let writable_lookup_end = num_static + total_writable_lookups;
 
@@ -498,14 +590,14 @@ fn parse_message(data: &[u8], offset: &mut usize) -> crate::Result<DecodedMessag
         })
         .collect();
 
-    Ok(DecodedMessage {
+    DecodedMessage {
         version,
         header,
         account_keys,
         recent_blockhash,
         instructions,
         address_table_lookups,
-    })
+    }
 }
 
 impl std::fmt::Display for DecodedTransaction {

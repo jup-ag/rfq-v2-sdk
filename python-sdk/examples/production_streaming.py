@@ -94,8 +94,8 @@ VOLUME_TIERS: List[Tuple[int, int]] = [
 MAX_PRICE_JUMP_PERCENT = 10
 # Jupiter wants a swap back within 10 s.
 DECODE_TIMEOUT_SECS = 5
-# Older ones accept swaps with a second fill that is hidden in a lookup table.
-MIN_DECODER_VERSION = (0, 3, 1)
+# 0.3.1 refuses version 1 transactions, and older ones do not see a second fill in a lookup table.
+MIN_DECODER_VERSION = (0, 4, 0)
 PING_INTERVAL_SECS = 10
 # Further swaps wait on the stream until one of these is done; each one runs a process.
 MAX_PARALLEL_SWAPS = 64
@@ -333,7 +333,7 @@ def require_decoder(decoder_bin: str) -> None:
         output = subprocess.run(
             [decoder_bin, "--version"],
             check=True, capture_output=True, text=True, timeout=DECODE_TIMEOUT_SECS,
-        ).stdout  # "decode-tx 0.3.1"
+        ).stdout  # "decode-tx 0.4.0"
         if tuple(int(part) for part in output.split()[-1].split(".")) < MIN_DECODER_VERSION:
             raise ValueError(f"found {output.strip()}")
     except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
@@ -394,10 +394,7 @@ async def process_and_sign_transaction(
     """
     logger.info("Processing transaction for swap UUID: %s", swap_uuid)
     maker = str(keypair.pubkey())
-    raw_tx = base64.b64decode(unsigned_tx_base64)
-    if raw_tx[:1] >= b"\x80":  # solders also reads v1 transactions, decode-tx does not
-        raise RuntimeError("unsupported transaction version")
-    transaction = VersionedTransaction.from_bytes(raw_tx)
+    transaction = VersionedTransaction.from_bytes(base64.b64decode(unsigned_tx_base64))
     if uses_durable_nonce(transaction):
         raise RuntimeError("durable-nonce transactions are not signed")
     num_signers = transaction.message.header.num_required_signatures

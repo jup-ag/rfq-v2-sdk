@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
+from solders import message as solders_message
 from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
@@ -298,14 +299,22 @@ def test_price_is_not_rounded_in_the_takers_favour():
     assert example.refusal_reason(fill, MAKER, books, NOW) is None
 
 
-def _swap_tx(taker, maker, payer, ix_data=b"\x02\x00\x00\x00"):
+# solders reads version 1 from 0.29 on, which needs Python 3.10
+VERSIONS = [0, 1] if hasattr(solders_message, "MessageV1") else [0]
+
+
+def _swap_tx(version, taker, maker, payer, ix_data=b"\x02\x00\x00\x00"):
     signers = [AccountMeta(key, True, False) for key in (taker, maker)]
     ix = Instruction(Pubkey.default(), ix_data, signers)
-    message = MessageV0.try_compile(payer, [ix], [], Hash.default())
+    if version == 1:
+        message = solders_message.MessageV1.try_compile(payer, [ix], Hash.default())
+    else:
+        message = MessageV0.try_compile(payer, [ix], [], Hash.default())
     return bytes(VersionedTransaction.populate(message, [Signature.default()] * 2))
 
 
-async def test_signs_only_our_slot_and_only_after_every_check(monkeypatch):
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_signs_only_our_slot_and_only_after_every_check(version, monkeypatch):
     """Runs the real signing function; every refusal below would otherwise move our money."""
     keypair, taker = Keypair(), Keypair().pubkey()
     us = keypair.pubkey()
@@ -320,19 +329,21 @@ async def test_signs_only_our_slot_and_only_after_every_check(monkeypatch):
         )
         return VersionedTransaction.from_bytes(base64.b64decode(signed))
 
-    good = _swap_tx(taker, us, payer=taker)
+    good = _swap_tx(version, taker, us, payer=taker)
     signed = await sign(good)
+    assert signed.version() == version
     assert signed.signatures[0] == Signature.default()
     assert signed.signatures[1].verify(us, to_bytes_versioned(signed.message))
 
     for reason, raw_tx in [
-        ("version", b"\x81" + good),
-        ("nonce", _swap_tx(taker, us, taker, example.ADVANCE_NONCE_DATA + b"\0")),
-        ("fee payer", _swap_tx(taker, us, payer=us)),
-        ("required signer", _swap_tx(taker, Keypair().pubkey(), payer=taker)),
+        ("nonce", _swap_tx(version, taker, us, taker, example.ADVANCE_NONCE_DATA + b"\0")),
+        ("fee payer", _swap_tx(version, taker, us, payer=us)),
+        ("required signer", _swap_tx(version, taker, Keypair().pubkey(), payer=taker)),
     ]:
         with pytest.raises(RuntimeError, match=reason):
             await sign(raw_tx)
+    with pytest.raises(ValueError):
+        await sign(b"\x82" + good[1:])  # a version that solders does not know
 
     decoded["fills"][0]["fill"]["levels"][0]["px_ticks"] = 90_000
     with pytest.raises(RuntimeError, match="below our ask"):
@@ -347,13 +358,13 @@ def test_refuses_a_decoder_that_is_missing_or_too_old(tmp_path):
     with pytest.raises(SystemExit, match="missing or too old"):
         example.require_decoder(str(decoder))
 
-    for script in ("exit 2", "echo decode-tx 0.3.0"):
+    for script in ("exit 2", "echo decode-tx 0.3.1"):
         decoder.write_text(f"#!/bin/sh\n{script}\n")
         decoder.chmod(0o755)
         with pytest.raises(SystemExit, match="missing or too old"):
             example.require_decoder(str(decoder))
 
-    for version in ("0.3.1", "0.10.0"):
+    for version in ("0.4.0", "0.10.0"):
         decoder.write_text(f"#!/bin/sh\necho decode-tx {version}\n")
         example.require_decoder(str(decoder))
 
