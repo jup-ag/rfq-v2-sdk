@@ -15,7 +15,13 @@ Each submodule defines its own ``__all__``; the names below are the
 convenience re-exports available directly on ``rfq_sdk``.
 """
 
+import os
+
 __version__ = "0.2.0"
+
+# With Python 3.9, gRPC's fork handling often crashes the processes that a bot starts, such as
+# decode-tx. gRPC reads this when it is imported.
+os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 
 # --- Submodules (re-exported as `rfq_sdk.<name>`) -------------------------
 
