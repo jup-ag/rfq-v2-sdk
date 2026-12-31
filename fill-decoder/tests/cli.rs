@@ -25,15 +25,23 @@ fn reports_the_fill_and_fails_for_a_key_that_is_not_exclusive() {
     std::thread::spawn(move || {
         let usdc = bs58::decode(USDC).into_vec().unwrap();
         let table = STANDARD.encode([vec![0; 56 + 40 * 32], usdc].concat());
-        let body = serde_json::json!({"result": {"value": [{"data": [table, "base64"]}]}});
-        let body = body.to_string();
-        for socket in rpc.incoming() {
+        let table = serde_json::json!({"data": [table, "base64"]});
+        // The first answer does not know the table
+        let answers = [serde_json::Value::Null, table.clone(), table];
+        for (socket, value) in rpc.incoming().zip(answers) {
+            let body = serde_json::json!({"result": {"value": [value]}}).to_string();
             let mut socket = socket.unwrap();
             let _ = socket.read(&mut [0; 4096]).unwrap();
             let head = format!("connection: close\r\ncontent-length: {}", body.len());
             write!(socket, "HTTP/1.1 200 OK\r\n{head}\r\n\r\n{body}").unwrap();
         }
     });
+
+    let output = decode_tx(&["--base64", TX, "--check", MAKER, "--json"], &rpc_url);
+    assert_eq!(output.status.code(), Some(1));
+    let reason = String::from_utf8(output.stderr).unwrap();
+    assert!(reason.contains("unresolved"), "{reason}");
+
     for (key, code) in [(MAKER, 0), ("somebody else", 1)] {
         let output = decode_tx(&["--base64", TX, "--check", key, "--json"], &rpc_url);
         assert_eq!(output.status.code(), Some(code));

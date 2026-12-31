@@ -342,18 +342,20 @@ async def test_signs_only_our_slot_and_only_after_every_check(monkeypatch):
         await sign(good)
 
 
-def test_refuses_a_decoder_that_is_missing_or_does_not_know_its_version(tmp_path):
+def test_refuses_a_decoder_that_is_missing_or_too_old(tmp_path):
     decoder = tmp_path / "decode-tx"
     with pytest.raises(SystemExit, match="missing or too old"):
         example.require_decoder(str(decoder))
 
-    decoder.write_text("#!/bin/sh\nexit 2\n")
-    decoder.chmod(0o755)
-    with pytest.raises(SystemExit, match="missing or too old"):
-        example.require_decoder(str(decoder))
+    for script in ("exit 2", "echo decode-tx 0.3.0"):
+        decoder.write_text(f"#!/bin/sh\n{script}\n")
+        decoder.chmod(0o755)
+        with pytest.raises(SystemExit, match="missing or too old"):
+            example.require_decoder(str(decoder))
 
-    decoder.write_text("#!/bin/sh\necho decode-tx 0.2.0\n")
-    example.require_decoder(str(decoder))
+    for version in ("0.3.1", "0.10.0"):
+        decoder.write_text(f"#!/bin/sh\necho decode-tx {version}\n")
+        example.require_decoder(str(decoder))
 
 
 async def test_asks_the_decoder_and_refuses_when_it_fails(tmp_path, monkeypatch, caplog):

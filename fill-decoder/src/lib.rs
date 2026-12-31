@@ -279,24 +279,25 @@ mod tests {
 
     #[test]
     fn test_fill_exclusivity_real_tx() {
-        let tx = decode_transaction_base64(REAL_TX2_BASE64).unwrap();
-        let msg = &tx.message;
+        let mut msg = decode_transaction_base64(REAL_TX2_BASE64).unwrap().message;
 
         // Maker accounts from the fill_exact_in (positions 4 and 5 in the IDL):
         let maker_base = "FmQGEXvc2houbBgw1HVPYf7gA6JBxzhCMUQWK1tky7B9";
         let maker_quote = "FUU2uSdMnTVcZWesD5Fen8AJUs7mSMdnM6qKMUCnqVw6";
         let fill_authority = "917Yp1mesMs14d32kDwH4uNocdhuB67QzzaYKezkjy4B";
 
-        // Each maker account should appear exclusively in the fill instruction.
-        let report = check_fill_exclusivity(msg, maker_base);
-        assert!(report.is_exclusive(), "maker_base: {}", report);
-        assert_eq!(report.fill_instruction_indices, vec![2]);
-
-        let report = check_fill_exclusivity(msg, maker_quote);
-        assert!(report.is_exclusive(), "maker_quote: {}", report);
-
-        let report = check_fill_exclusivity(msg, fill_authority);
-        assert!(report.is_exclusive(), "fill_authority: {}", report);
+        // The transaction uses the entries 0, 2, 20 and 40 of its table. As long as one of them is
+        // unknown, it can hide a second fill.
+        let table = msg.address_table_lookups[0].account_key.clone();
+        for (known_entries, exclusive) in [(0, false), (40, false), (41, true)] {
+            let entries = vec!["11111111111111111111111111111111".to_string(); known_entries];
+            resolve_address_lookups(&mut msg, &LookupTableMap::from([(table.clone(), entries)]));
+            for key in [maker_base, maker_quote, fill_authority] {
+                let report = check_fill_exclusivity(&msg, key);
+                assert_eq!(report.is_exclusive(), exclusive, "{report}");
+                assert_eq!(report.fill_instruction_indices, vec![2]);
+            }
+        }
     }
 
     #[test]
@@ -705,6 +706,7 @@ mod tests {
             pubkey: TEST_MAKER_AUTH.to_string(),
             fill_instruction_indices: vec![0, 1],
             non_fill_instruction_indices: vec![],
+            has_unresolved_accounts: false,
         };
         assert!(!report.is_exclusive());
     }
@@ -1015,6 +1017,268 @@ mod tests {
         assert_eq!(instruction.accounts[13].label.as_deref(), Some("user"));
         let quote_mint = &instruction.fill_mints.as_ref().unwrap().quote_mint;
         assert_eq!(quote_mint, &tx.message.account_keys[7]);
+    }
+
+    /// Serialize a v0 transaction with address table lookups. Counts and lengths must be < 128.
+    fn v0_tx(
+        header: [u8; 3],
+        keys: &[[u8; 32]],
+        ixs: &[(u8, Vec<u8>, Vec<u8>)],
+        lookups: &[([u8; 32], &[u8], &[u8])],
+    ) -> Vec<u8> {
+        let mut tx = legacy_tx(header, keys, ixs);
+        tx.insert(1 + 64 * header[0] as usize, 0x80);
+        tx.push(lookups.len() as u8);
+        for (table_key, writable, readonly) in lookups {
+            tx.extend_from_slice(table_key);
+            tx.push(writable.len() as u8);
+            tx.extend_from_slice(writable);
+            tx.push(readonly.len() as u8);
+            tx.extend_from_slice(readonly);
+        }
+        tx
+    }
+
+    fn lookup_table_map(entries: &[([u8; 32], &[&str])]) -> LookupTableMap {
+        entries
+            .iter()
+            .map(|(key, addrs)| {
+                (
+                    bs58::encode(key).into_string(),
+                    addrs.iter().map(|s| (*s).to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_embedded_fill_with_rfq_program_behind_lookup_table() {
+        // Static keys omit RFQ_V2_PROGRAM_ID, quote_mint (USDC), and instructions_sysvar:
+        // 0 taker, 1 maker auth (signers); 2..=5 writable token accounts;
+        // 6 base mint, 7 token program, 8 Jupiter.
+        let keys = [
+            TEST_TAKER,
+            key32(TEST_MAKER_AUTH),
+            [0x11; 32],
+            [0x22; 32],
+            key32("FmQGEXvc2houbBgw1HVPYf7gA6JBxzhCMUQWK1tky7B9"),
+            key32("FUU2uSdMnTVcZWesD5Fen8AJUs7mSMdnM6qKMUCnqVw6"),
+            key32("A3QAoKnf3jFcCfTGvEpE7KVBMZqXQJwvwt6Uc4UExkDp"),
+            key32(TEST_TOKEN_PROGRAM),
+            key32(JUPITER_PROGRAM_ID),
+        ];
+        // Readonly lookup indices: 9 = RFQ program, 10 = USDC quote mint, 11 = instructions sysvar.
+        let accounts = vec![9, 0, 1, 2, 3, 4, 5, 6, 10, 7, 7, 11];
+        let table_key = [0xAA; 32];
+        let tx = v0_tx(
+            [2, 1, 3],
+            &keys,
+            &[(8, accounts, route_v2_data(&[rfq_route_step()], &[]))],
+            &[(table_key, &[], &[0, 1, 2])],
+        );
+
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+        // Fails closed before lookup tables are resolved.
+        assert!(message.instructions[0].fill.is_none());
+        assert!(message.instructions[0].fill_mints.is_none());
+        assert!(message.instructions[0]
+            .accounts
+            .iter()
+            .all(|a| a.label.is_none()));
+        assert!(!check_fill_exclusivity(&message, TEST_MAKER_AUTH).is_exclusive());
+
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let tables = lookup_table_map(&[(
+            table_key,
+            &[
+                RFQ_V2_PROGRAM_ID,
+                usdc,
+                "Sysvar1nstructions1111111111111111111111111",
+            ],
+        )]);
+        resolve_address_lookups(&mut message, &tables);
+
+        let ix = &message.instructions[0];
+        let (fill, analysis) = ix
+            .fill
+            .as_ref()
+            .expect("embedded fill decoded after ALT resolution");
+        assert_eq!(fill.taker_side, Side::Bid);
+        assert_eq!(analysis.total_lots_filled, 100);
+
+        let mints = ix.fill_mints.as_ref().expect("fill_mints populated");
+        assert_eq!(
+            mints.base_mint,
+            "A3QAoKnf3jFcCfTGvEpE7KVBMZqXQJwvwt6Uc4UExkDp"
+        );
+        assert_eq!(mints.quote_mint, usdc);
+        assert_eq!(mints.input_mint, usdc);
+        assert_eq!(mints.output_mint, mints.base_mint);
+
+        let labels: Vec<Option<&str>> = ix.accounts.iter().map(|a| a.label.as_deref()).collect();
+        let mut expected_labels = vec![None];
+        expected_labels.extend(FILL_ACCOUNT_LABELS.iter().copied().map(Some));
+        assert_eq!(labels, expected_labels);
+
+        assert!(check_fill_exclusivity(&message, TEST_MAKER_AUTH).is_exclusive());
+    }
+
+    #[test]
+    fn test_direct_fill_with_quote_mint_behind_lookup_table() {
+        let mut accounts = rfq_block_accounts()[1..].to_vec();
+        accounts[7] = 12; // LookupReadonly[0]
+        let data = build_instruction_data(Side::Bid, 100, 0, 1, 1, &[(1, 100)]);
+        let table_key = [0xFF; 32];
+        let tx = v0_tx(
+            [2, 1, 6],
+            &jupiter_keys(),
+            &[(10, accounts, data)],
+            &[(table_key, &[], &[0])],
+        );
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+        let tables = lookup_table_map(&[(table_key, &["our mint"])]);
+        resolve_address_lookups(&mut message, &tables);
+
+        let mints = message.instructions[0].fill_mints.as_ref().unwrap();
+        assert_eq!(mints.quote_mint, "our mint");
+        assert_eq!(mints.input_mint, "our mint"); // the taker buys base
+    }
+
+    #[test]
+    fn test_decoy_block_behind_lookup_program_is_ignored() {
+        // Static keys omit RFQ_V2_PROGRAM_ID: 0 taker, 1 maker auth, 2..=5 writable,
+        // 6 base mint, 7 quote mint, 8 token program, 9 sysvar, 10 Jupiter.
+        let mut keys = jupiter_keys().to_vec();
+        keys.remove(10); // remove static RFQ_V2_PROGRAM_ID; Jupiter is now index 10
+                         // Readonly lookup indices: 11 = unrelated AMM program, 12 = RFQ_V2_PROGRAM_ID.
+        let mut accounts = vec![11, 0, 1, 2, 3, 4, 5, 7, 6, 8, 8, 9]; // decoy with swapped mints
+        accounts.extend([12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9]); // real block
+        let table_key = [0xBB; 32];
+        let tx = v0_tx(
+            [2, 1, 5],
+            &keys,
+            &[(10, accounts, route_v2_data(&[rfq_route_step()], &[]))],
+            &[(table_key, &[], &[0, 1])],
+        );
+
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+        assert!(message.instructions[0].fill.is_none());
+
+        let tables = lookup_table_map(&[(
+            table_key,
+            &[
+                "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+                RFQ_V2_PROGRAM_ID,
+            ],
+        )]);
+        resolve_address_lookups(&mut message, &tables);
+
+        let ix = &message.instructions[0];
+        assert!(ix.fill.is_some());
+        assert!(ix.accounts[..12].iter().all(|a| a.label.is_none()));
+        assert_eq!(ix.accounts[13].label.as_deref(), Some("user"));
+        assert_eq!(
+            ix.fill_mints.as_ref().unwrap().quote_mint,
+            message.account_keys[7]
+        );
+    }
+
+    #[test]
+    fn test_second_rfq_program_behind_lookup_table_rejects_fill() {
+        // One static RFQ_V2_PROGRAM_ID plus a second one hidden in a lookup table.
+        let mut accounts = rfq_block_accounts();
+        accounts.push(12); // LookupReadonly[0]
+        let table_key = [0xCC; 32];
+        let tx = v0_tx(
+            [2, 1, 6],
+            &jupiter_keys(),
+            &[(11, accounts, route_v2_data(&[rfq_route_step()], &[]))],
+            &[(table_key, &[], &[0])],
+        );
+
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+        assert!(message.instructions[0].fill.is_some());
+        assert!(!check_fill_exclusivity(&message, TEST_MAKER_AUTH).is_exclusive());
+
+        let tables = lookup_table_map(&[(table_key, &[RFQ_V2_PROGRAM_ID])]);
+        resolve_address_lookups(&mut message, &tables);
+
+        let ix = &message.instructions[0];
+        assert!(ix.fill.is_none());
+        assert!(ix.fill_mints.is_none());
+        assert!(ix.accounts.iter().all(|a| a.label.is_none()));
+    }
+
+    #[test]
+    fn test_non_sysvar_behind_lookup_table_rejects_fill() {
+        // Static RFQ_V2_PROGRAM_ID, but instructions_sysvar position comes from an ALT
+        // and resolves to an unrelated account.
+        let mut accounts = rfq_block_accounts();
+        accounts[11] = 12; // LookupReadonly[0] instead of static sysvar
+        let table_key = [0xDD; 32];
+        let tx = v0_tx(
+            [2, 1, 6],
+            &jupiter_keys(),
+            &[(11, accounts, route_v2_data(&[rfq_route_step()], &[]))],
+            &[(table_key, &[], &[0])],
+        );
+
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+        assert!(message.instructions[0].fill.is_some());
+
+        let tables = lookup_table_map(&[(table_key, &["11111111111111111111111111111111"])]);
+        resolve_address_lookups(&mut message, &tables);
+
+        let ix = &message.instructions[0];
+        assert!(ix.fill.is_none());
+        assert!(ix.fill_mints.is_none());
+        assert!(ix.accounts.iter().all(|a| a.label.is_none()));
+    }
+
+    #[test]
+    fn test_embedded_fill_partial_lookup_resolution() {
+        // RFQ_V2_PROGRAM_ID lives in table A; quote_mint and instructions_sysvar live in table B.
+        let mut keys = jupiter_keys().to_vec();
+        keys.remove(10); // remove static RFQ_V2_PROGRAM_ID; Jupiter is index 10
+                         // Readonly lookup indices: 11 = table A[0] (RFQ), 12 = table B[0] (USDC), 13 = table B[1] (sysvar).
+        let accounts = vec![11, 0, 1, 2, 3, 4, 5, 6, 12, 8, 8, 13];
+        let table_a = [0xE1; 32];
+        let table_b = [0xE2; 32];
+        let tx = v0_tx(
+            [2, 1, 5],
+            &keys,
+            &[(10, accounts, route_v2_data(&[rfq_route_step()], &[]))],
+            &[(table_a, &[], &[0]), (table_b, &[], &[0, 1])],
+        );
+
+        let mut message = decode_transaction_bytes(&tx).unwrap().message;
+        assert!(message.instructions[0].fill.is_none());
+
+        // Step 1: resolve only table A — fill is found, quote_mint stays a placeholder.
+        resolve_address_lookups(
+            &mut message,
+            &lookup_table_map(&[(table_a, &[RFQ_V2_PROGRAM_ID])]),
+        );
+        let ix = &message.instructions[0];
+        assert!(ix.fill.is_some());
+        assert_eq!(
+            ix.fill_mints.as_ref().unwrap().quote_mint,
+            "LookupReadonly[1]"
+        );
+
+        // Step 2: resolve table B — quote_mint resolves to real pubkey and fill remains valid.
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        resolve_address_lookups(
+            &mut message,
+            &lookup_table_map(&[(
+                table_b,
+                &[usdc, "Sysvar1nstructions1111111111111111111111111"],
+            )]),
+        );
+        let ix = &message.instructions[0];
+        assert!(ix.fill.is_some());
+        assert_eq!(ix.fill_mints.as_ref().unwrap().quote_mint, usdc);
+        assert!(check_fill_exclusivity(&message, TEST_MAKER_AUTH).is_exclusive());
     }
 
     /// A type that is missing in `enum Swap` or `enum CandidateSwap`, or has other fields there

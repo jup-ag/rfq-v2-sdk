@@ -11,13 +11,18 @@ pub struct ExclusivityReport {
     pub fill_instruction_indices: Vec<usize>,
     /// Instruction indices where this pubkey appears but NO fill was detected.
     pub non_fill_instruction_indices: Vec<usize>,
+    /// Whether an account is still a lookup-table placeholder, which can hide a second fill.
+    pub has_unresolved_accounts: bool,
 }
 
 impl ExclusivityReport {
     /// Returns `true` if the pubkey is found in exactly one fill instruction
-    /// and does **not** appear in any non-fill instruction (on-chain guard 6005).
+    /// and does **not** appear in any non-fill instruction (on-chain guard 6005),
+    /// and every account of the transaction is known.
     pub fn is_exclusive(&self) -> bool {
-        self.fill_instruction_indices.len() == 1 && self.non_fill_instruction_indices.is_empty()
+        self.fill_instruction_indices.len() == 1
+            && self.non_fill_instruction_indices.is_empty()
+            && !self.has_unresolved_accounts
     }
 }
 
@@ -28,6 +33,12 @@ impl std::fmt::Display for ExclusivityReport {
                 f,
                 "✓ {} appears exclusively in fill instruction(s) {:?}",
                 self.pubkey, self.fill_instruction_indices,
+            )
+        } else if self.has_unresolved_accounts {
+            write!(
+                f,
+                "✗ {} cannot be checked: the transaction has unresolved lookup-table accounts",
+                self.pubkey,
             )
         } else if self.fill_instruction_indices.is_empty() {
             write!(f, "✗ {} not found in any fill instruction", self.pubkey)
@@ -57,6 +68,9 @@ impl std::fmt::Display for ExclusivityReport {
 /// the maker's token accounts must only be referenced by the fill instruction,
 /// not by other route legs or programs in the transaction.
 ///
+/// Call [`resolve_address_lookups`](crate::resolve_address_lookups) with all lookup tables of the
+/// message first: no pubkey is exclusive while an account is unknown.
+///
 /// **Note:** For CPI fills (e.g. via Jupiter), the entire Jupiter instruction
 /// is treated as "the fill instruction" because account resolution happens at
 /// the top-level compiled instruction boundary.
@@ -78,9 +92,12 @@ pub fn check_fill_exclusivity(message: &DecodedMessage, pubkey: &str) -> Exclusi
         }
     }
 
+    let mut accounts = message.instructions.iter().flat_map(|ix| &ix.accounts);
     ExclusivityReport {
         pubkey: pubkey.to_string(),
         fill_instruction_indices: fill_indices,
         non_fill_instruction_indices: non_fill_indices,
+        // Base-58 has no `]`, so only `LookupWritable[N]` and `LookupReadonly[N]` end like this
+        has_unresolved_accounts: accounts.any(|a| a.pubkey.ends_with(']')),
     }
 }

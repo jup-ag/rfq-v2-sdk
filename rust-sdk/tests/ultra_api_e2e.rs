@@ -8,7 +8,9 @@
 mod common;
 
 use common::TestConfig;
-use fill_decoder::{decode_transaction_base64, FillAnalysis, FillExactInInstruction};
+use fill_decoder::{
+    decode_jupiter_rfq_fill, decode_transaction_base64, FillAnalysis, FillExactInInstruction,
+};
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 
@@ -296,7 +298,12 @@ async fn test_decode_spl_token_order() {
     let mut found_rfq_v2 = false;
 
     for ix in &decoded.message.instructions {
-        if let Some((fill_ix, analysis)) = &ix.fill {
+        // `fill` is empty when the RFQ program is in a lookup table, which this test does not load
+        let fill = ix
+            .fill
+            .clone()
+            .or_else(|| decode_jupiter_rfq_fill(&ix.data));
+        if let Some((fill_ix, analysis)) = &fill {
             println!("\n  RFQ v2 fill in an instruction of {}:", ix.program_id);
             print_fill(fill_ix, analysis);
             found_rfq_v2 = true;

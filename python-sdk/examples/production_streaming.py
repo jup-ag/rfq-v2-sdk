@@ -94,6 +94,8 @@ VOLUME_TIERS: List[Tuple[int, int]] = [
 MAX_PRICE_JUMP_PERCENT = 10
 # Jupiter wants a swap back within 10 s.
 DECODE_TIMEOUT_SECS = 5
+# Older ones accept swaps with a second fill that is hidden in a lookup table.
+MIN_DECODER_VERSION = (0, 3, 1)
 PING_INTERVAL_SECS = 10
 # Further swaps wait on the stream until one of these is done; each one runs a process.
 MAX_PARALLEL_SWAPS = 64
@@ -326,12 +328,15 @@ def uses_durable_nonce(transaction: VersionedTransaction) -> bool:
 
 
 def require_decoder(decoder_bin: str) -> None:
-    """Exit unless ``decode-tx`` runs and is 0.2.0 or later; older ones have no ``--version``."""
+    """Exit unless ``decode-tx`` runs and is ``MIN_DECODER_VERSION`` or later."""
     try:
-        subprocess.run(
-            [decoder_bin, "--version"], check=True, capture_output=True, timeout=DECODE_TIMEOUT_SECS
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
+        output = subprocess.run(
+            [decoder_bin, "--version"],
+            check=True, capture_output=True, text=True, timeout=DECODE_TIMEOUT_SECS,
+        ).stdout  # "decode-tx 0.3.1"
+        if tuple(int(part) for part in output.split()[-1].split(".")) < MIN_DECODER_VERSION:
+            raise ValueError(f"found {output.strip()}")
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
         raise SystemExit(
             f"error: decode-tx is missing or too old ({exc}); run `cargo install --locked --path "
             "fill-decoder --features cli` again or set FILL_DECODER_BIN"

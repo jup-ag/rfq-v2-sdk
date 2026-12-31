@@ -845,7 +845,7 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fill-decoder"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.21.7",
  "borsh 1.9.0",
