@@ -1,0 +1,248 @@
+diff --git a/server/src/client.rt b/server/src/client.rt
+index d1cf8a5..db18cfc 100644
+--- a/server/src/client.rt
++++ b/server/src/client.rt
+@@ -145,8 +145,12 @@ impl Opening {
+     #[unconfined]
+     fn poll(&mut self, context: &mut Context<'_>, fields: &[Field], ends: bool) -> Poll<Result<u32, NotSent>> {
+         let ticket = self.ticket;
+-        let waker = context.waker().clone();
+-        match with(&self.door.state, |state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.open(fields, ends, ticket, waker, wakers) }) {
++        let own = context.waker();
++        let waker = own.clone();
++        match with(&self.door.state, |state, wakers| total_if { ⊤ } panics_only_if { ⊥ } {
++            wakers.own = Some(own);
++            state.open(fields, ends, ticket, waker, wakers)
++        }) {
+             Begun::Queued(ticket) => {
+                 self.ticket = Some(ticket);
+                 Poll::Pending
+@@ -205,8 +209,12 @@ impl Answer {
+     #[unconfined]
+     pub fn poll_response(&mut self, context: &mut Context<'_>) -> Poll<Result<Response, Reset>> {
+         let stream = self.body.half.stream;
+-        let waker = context.waker().clone();
+-        match self.body.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.take_head(stream, waker, wakers) }) {
++        let own = context.waker();
++        let waker = own.clone();
++        match self.body.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } {
++            wakers.own = Some(own);
++            state.take_head(stream, waker, wakers)
++        }) {
+             Head::Waits => Poll::Pending,
+             Head::Came { fields, ends } => {
+                 self.body.is_empty = ends;
+diff --git a/server/src/mailbox.rt b/server/src/mailbox.rt
+index 55a6f0c..b5f4b12 100644
+--- a/server/src/mailbox.rt
++++ b/server/src/mailbox.rt
+@@ -429,8 +429,7 @@ impl State {
+                     Head::Never(CANCEL)
+                 }
+                 None => {
+-                    wakers.take(&mut one.reader);
+-                    one.reader = Some(waker);
++                    wakers.replace(&mut one.reader, waker);
+                     Head::Waits
+                 }
+             },
+@@ -464,8 +463,7 @@ impl State {
+             wakers.add(waker);
+             Part::Cut(code)
+         } else {
+-            wakers.take(&mut one.reader);
+-            one.reader = Some(waker);
++            wakers.replace(&mut one.reader, waker);
+             Part::Empty
+         };
+         self.boxes.put(one);
+@@ -555,8 +553,7 @@ impl State {
+             wakers.add(waker);
+             return Sent::Refused(CANCEL);
+         };
+-        wakers.take(&mut one.writer);
+-        one.writer = Some(waker);
++        wakers.replace(&mut one.writer, waker);
+         self.boxes.put(one);
+         Sent::Later
+     }
+@@ -573,8 +570,7 @@ impl State {
+         };
+         let reset = one.reset;
+         if reset.is_none() {
+-            wakers.take(&mut one.canceler);
+-            one.canceler = Some(waker);
++            wakers.replace(&mut one.canceler, waker);
+         } else {
+             wakers.add(waker);
+         }
+diff --git a/server/src/openers.rt b/server/src/openers.rt
+index 413f67c..08e2e4f 100644
+--- a/server/src/openers.rt
++++ b/server/src/openers.rt
+@@ -68,7 +68,7 @@ impl Openers {
+         ensures { self.old.list ≡ [] → self.new.list ≡ [] }
+     {
+         if self.list.len() > 0 {
+-            wakers.add(self.list.remove(0).waker);
++            wakers.call(self.list.remove(0).waker);
+         }
+     }
+ 
+@@ -78,7 +78,7 @@ impl Openers {
+         ensures { self.new.list ≡ [] }
+     {
+         while let Some(opener) = self.list.pop() {
+-            wakers.add(opener.waker);
++            wakers.call(opener.waker);
+         }
+     }
+ }
+diff --git a/server/src/request.rt b/server/src/request.rt
+index a2af201..6a42d9f 100644
+--- a/server/src/request.rt
++++ b/server/src/request.rt
+@@ -34,7 +34,7 @@ impl Half {
+     /// Does some work under the lock, and then calls the wakers that it gives.
+     #[partial]
+     #[unconfined]
+-    pub(crate) fn with<R: Drop, F: FnOnce(&mut State, &mut Wakers) -> R>(&self, work: F) -> R
++    pub(crate) fn with<'a, R: Drop, F: FnOnce(&mut State, &mut Wakers<'a>) -> R>(&self, work: F) -> R
+         requires allowed { (state : MutValue State) (wakers : MutValue Wakers) → F-FnOnce.pre work (state, wakers) }
+         requires ends {
+             (call : ThisCall) (state : MutValue State) (wakers : MutValue Wakers)
+@@ -52,7 +52,7 @@ impl Half {
+ /// Does some work under the lock, and then calls the wakers that it gives.
+ #[partial]
+ #[unconfined]
+-pub(crate) fn with<R: Drop, F: FnOnce(&mut State, &mut Wakers) -> R>(state: &Lock<State>, work: F) -> R
++pub(crate) fn with<'a, R: Drop, F: FnOnce(&mut State, &mut Wakers<'a>) -> R>(state: &Lock<State>, work: F) -> R
+     requires allowed { (state : MutValue State) (wakers : MutValue Wakers) → F-FnOnce.pre work (state, wakers) }
+     requires ends {
+         (call : ThisCall) (state : MutValue State) (wakers : MutValue Wakers)
+@@ -141,8 +141,12 @@ impl Body {
+     #[unconfined]
+     pub fn poll_next(&self, context: &mut Context<'_>) -> Poll<Result<Option<Vec<u8>>, Reset>> {
+         let stream = self.half.stream;
+-        let waker = context.waker().clone();
+-        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.read(stream, waker, wakers) }) {
++        let own = context.waker();
++        let waker = own.clone();
++        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } {
++            wakers.own = Some(own);
++            state.read(stream, waker, wakers)
++        }) {
+             Part::Empty => Poll::Pending,
+             Part::Taken(part) => Poll::Ready(Ok(Some(part))),
+             Part::End => Poll::Ready(Ok(None)),
+@@ -313,8 +317,12 @@ impl Writer {
+     #[unconfined]
+     fn poll_bytes(&self, context: &mut Context<'_>, bytes: &[u8], ends: bool) -> Poll<Result<usize, Reset>> {
+         let stream = self.half.stream;
+-        let waker = context.waker().clone();
+-        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.send_data(stream, bytes, ends, waker, wakers) }) {
++        let own = context.waker();
++        let waker = own.clone();
++        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } {
++            wakers.own = Some(own);
++            state.send_data(stream, bytes, ends, waker, wakers)
++        }) {
+             Sent::Later => Poll::Pending,
+             Sent::Count(count) => Poll::Ready(Ok(count)),
+             Sent::Refused(code) => Poll::Ready(Err(Reset { code })),
+@@ -373,8 +381,12 @@ impl Writer {
+     #[unconfined]
+     fn poll_canceled(&self, context: &mut Context<'_>) -> Poll<Reset> {
+         let stream = self.half.stream;
+-        let waker = context.waker().clone();
+-        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.wait_for_reset(stream, waker, wakers) }) {
++        let own = context.waker();
++        let waker = own.clone();
++        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } {
++            wakers.own = Some(own);
++            state.wait_for_reset(stream, waker, wakers)
++        }) {
+             Some(code) => Poll::Ready(Reset { code }),
+             None => Poll::Pending,
+         }
+diff --git a/server/src/wakers.rt b/server/src/wakers.rt
+index dd1d6c1..2bdd6c0 100644
+--- a/server/src/wakers.rt
++++ b/server/src/wakers.rt
+@@ -5,23 +5,48 @@ use std::vec::Vec;
+ 
+ /// Wakers to call once the lock is free, since a waker may do anything, and so may its drop.
+ #[derive(Drop)]
+-pub(crate) struct Wakers {
++pub(crate) struct Wakers<'a> {
+     list: Vec<Waker>,
++    /// Those left over: a poll's own if it is ready, else the one that it takes the place of, and that of a future that
++    /// gives its place up.
++    left: Vec<Waker>,
++    /// The waker of the task that polls.
++    pub(crate) own: Option<&'a Waker>,
+ }
+ 
+-impl Wakers {
++impl<'a> Wakers<'a> {
+     #[total]
+     #[never_panics]
+-    pub(crate) fn new() -> Wakers {
+-        Wakers { list: Vec::new() }
++    pub(crate) fn new() -> Wakers<'a> {
++        Wakers { list: Vec::new(), left: Vec::new(), own: None }
+     }
+ 
++    /// Takes a waker to call.
+     #[total]
+     #[never_panics]
+-    pub(crate) fn add(&mut self, waker: Waker) {
++    pub(crate) fn call(&mut self, waker: Waker) {
+         self.list.push(waker);
+     }
+ 
++    /// Takes a waker that is left over.
++    #[total]
++    #[never_panics]
++    pub(crate) fn add(&mut self, waker: Waker) {
++        self.left.push(waker);
++    }
++
++    /// Keeps a waker there, and takes the one before it.
++    #[total]
++    #[never_panics]
++    pub(crate) fn replace(&mut self, place: &mut Option<Waker>, waker: Waker)
++        ensures { place.new ≡ Some waker }
++    {
++        if let Some(before) = place.take() {
++            self.left.push(before);
++        }
++        *place = Some(waker);
++    }
++
+     /// Takes the waker that is kept there.
+     #[total]
+     #[never_panics]
+@@ -33,11 +58,22 @@ impl Wakers {
+         }
+     }
+ 
++    /// Of those left over, it only calls another task's, which has to ask again. Woken for its own, the task that polls
++    /// would be polled again at once, and an idle stream would never rest.
+     #[partial]
+     #[unconfined]
+     pub(crate) fn wake(self) {
+         for waker in self.list {
+             waker.wake();
+         }
++        for waker in self.left {
++            let is_own = match self.own {
++                Some(own) => own.will_wake(&waker),
++                None => false,
++            };
++            if !is_own {
++                waker.wake();
++            }
++        }
+     }
+ }

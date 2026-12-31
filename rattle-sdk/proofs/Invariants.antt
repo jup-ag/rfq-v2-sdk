@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rfq_sdk.crate.given use quote-are_sound-given, quote-into_messages-given
+from Rattle.rfq_sdk.specs use are_sound, level
+from RattleGenerated.Prelude use ◌++◌, ◌≡◌
+from std.List use map
+
+-- The levels so far were sound, so the rest decides.
+abbrev pub quote-are_sound {𝓁} : quote-are_sound-given {𝓁, _}
+quote-are_sound = record { loop-level = λ now. are_sound now.levels.now ≡ are_sound now.level-iterator }
+
+abbrev pub quote-into_messages {𝓁} : quote-into_messages-given {𝓁, _}
+quote-into_messages = record {
+  loop-level = λ now. now.messages ++ map level now.level-iterator ≡ map level now.levels.now;
+}

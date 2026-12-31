@@ -1,0 +1,85 @@
+"""An experimental client for the RFQ v2 market maker API, written in Rattle."""
+
+module(name = "rfq_sdk")
+
+# A checkout of Rattle beside this repository, with its compiler at rattle/build/rattle. For another place, put
+# `common --override_module=rattle=/path/to/rattle/rattle` in the gitignored user.bazelrc.
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattle/rattle",
+)
+
+# gRPC, HTTP/2, TLS and an async runtime. Bazel reads overrides only here, so this has those of the libraries below too.
+bazel_dep(name = "rattle_grpc", version = "0.1.0")
+git_override(
+    module_name = "rattle_grpc",
+    commit = "99f48c537af30e918253f0de53945f9ee8620215",
+    remote = "https://github.com/by77er/rattle-grpc.git",
+)
+
+bazel_dep(name = "rattle_h2", version = "0.1.0")
+git_override(
+    module_name = "rattle_h2",
+    commit = "7150e3eba610913a4cbff84553b7bdb83252307d",
+    patch_strip = 1,
+    # Without it, a stream that waits for the server uses a whole core, since the task that waits wakes itself.
+    # shortcut: two tasks that wait for the same thing on one stream, such as room to send, still keep each other awake.
+    # When that happens often, rattle-h2 has to keep a list of who waits.
+    patches = ["//:patches/rattle-h2-idle.patch"],
+    remote = "https://github.com/by77er/rattle-h2.git",
+)
+
+bazel_dep(name = "rattle_tls", version = "0.1.0")
+git_override(
+    module_name = "rattle_tls",
+    commit = "a03866ec6668bd6015cef1e72f6fa77fcffafcc6",
+    remote = "https://github.com/by77er/rattle-tls.git",
+)
+
+bazel_dep(name = "rattle_async", version = "0.2.0")
+git_override(
+    module_name = "rattle_async",
+    commit = "b3e9dbb2e6fc472162be2df2112baa20f6716a5a",
+    remote = "https://github.com/by77er/rattle-async.git",
+)
+
+bazel_dep(name = "rattle_service", version = "0.2.0")
+git_override(
+    module_name = "rattle_service",
+    commit = "6cebd48b3a0faced7472a4afd1797ce2e08f28d6",
+    remote = "https://github.com/by77er/rattle-service.git",
+)
+
+bazel_dep(name = "rattle_transport", version = "0.1.0")
+git_override(
+    module_name = "rattle_transport",
+    commit = "ae14c39e2d4f3d3bde0e6ab04fcce929b25b9eb4",
+    remote = "https://github.com/by77er/rattle-transport.git",
+)
+
+# rules_rust reads only the root module's settings. These are Rattle's own, for its proof checker.
+bazel_dep(name = "rules_rust", version = "0.74.0")
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    extra_exec_rustc_flags = ["-Clink-arg=-fuse-ld=bfd"],
+    extra_rustc_flags = [
+        "-Copt-level=3",
+        "-Clink-arg=-fuse-ld=bfd",
+        "-Clink-arg=-Wl,--build-id=sha1",
+    ],
+    sha256s = {
+        "2026-08-15/cargo-nightly-x86_64-unknown-linux-gnu.tar.gz": "a00f701da31271c4fd1e1f1beb4a5b1fce24d734a7533cefacb347772ccfcf40",
+        "2026-08-15/clippy-nightly-x86_64-unknown-linux-gnu.tar.gz": "6030fa0c01ab0f6eb45d3be500f1568cb7a59e22b4224421200a5768e2a9220d",
+        "2026-08-15/llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.gz": "de1ee71ba3231e13685acab396cc74dfed4b7c56f57fc2181b2b072db8e5b66c",
+        "2026-08-15/rust-std-nightly-x86_64-unknown-linux-gnu.tar.gz": "a35feec0624e680018e80408fd5dede4d434ba871b436cfe7a23dd6c7e36fbd0",
+        "2026-08-15/rustc-nightly-x86_64-unknown-linux-gnu.tar.gz": "c55dd47911d44fb0f14f4aafcbfed83489e6bb5ca3849adc9a1a8d6cadb2dca0",
+        "2026-08-15/rustfmt-nightly-x86_64-unknown-linux-gnu.tar.gz": "1a8b006754f0966fe3c7a7173f5a2ba599bf2886f3cf9110a4faf2c74302aa9f",
+    },
+    # The hashes are of these archives, and rules_rust would pick others.
+    urls = ["https://static.rust-lang.org/dist/{}.tar.gz"],
+    versions = ["nightly/2026-08-15"],
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")

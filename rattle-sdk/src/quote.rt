@@ -1,0 +1,179 @@
+//! A quote, and the draft that it is made from.
+
+ghost { from std.List use map };
+
+use market_maker::{Cluster, MarketMakerQuote, PriceLevel, TokenPair};
+use std::string::String;
+use std::vec::Vec;
+
+/// One of the two tokens of a pair.
+#[derive(Clone, Drop, PartialEq, Debug)]
+pub struct Token {
+    /// The mint.
+    pub address: String,
+    pub decimals: u32,
+    pub symbol: String,
+    /// The token program that owns the mint.
+    pub owner: String,
+}
+
+#[derive(Clone, Drop, PartialEq, Debug)]
+pub struct Pair {
+    pub base: Token,
+    pub quote: Token,
+}
+
+/// A price, and how much is on offer at it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Level {
+    /// In the base token's smallest unit, such as lamports.
+    pub volume: u64,
+    /// For one whole base token, in the quote token's smallest unit: 150,000,000 is 150 USDC.
+    pub price: u64,
+}
+
+/// All that goes into a quote. [`Draft::build`] checks it.
+#[derive(Drop)]
+pub struct Draft {
+    pub maker_id: String,
+    /// The maker's address on Solana.
+    pub maker_address: String,
+    /// One more than the last one. For the first, ask [`crate::Client::get_last_sequence_number`].
+    pub sequence_number: u64,
+    pub cluster: Cluster,
+    pub pair: Pair,
+    /// In the base token's smallest unit.
+    pub lot_size_base: u64,
+    /// How long the quote holds. The server wants at least 10 seconds.
+    pub expiry_secs: u64,
+    pub bids: Vec<Level>,
+    pub asks: Vec<Level>,
+}
+
+/// Why a draft makes no quote.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BadDraft {
+    /// It has neither a bid nor an ask.
+    NoLevel,
+    /// One of its levels has a price or a volume of zero.
+    ZeroLevel,
+}
+
+/// A quote that can be sent. Only [`Draft::build`] makes one, so it has a level and every field that the server requires.
+#[derive(Drop)]
+pub struct Quote {
+    pub(crate) message: MarketMakerQuote,
+    ghost sound: { specs.IsQuote message },
+}
+
+impl Token {
+    fn into_message(self) -> market_maker::Token
+        ensures { result ≡ specs.token self }
+    {
+        market_maker::Token {
+            address: Some(self.address),
+            decimals: Some(self.decimals),
+            symbol: Some(self.symbol),
+            owner: Some(self.owner),
+            unknown_fields: Vec::new(),
+        }
+    }
+}
+
+impl Pair {
+    /// SOL and USDC on mainnet.
+    pub fn sol_usdc() -> Pair {
+        let token = |address: &str, decimals: u32, symbol: &str| Token {
+            address: String::from(address),
+            decimals,
+            symbol: String::from(symbol),
+            owner: String::from("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+        };
+        Pair {
+            base: token("So11111111111111111111111111111111111111112", 9, "SOL"),
+            quote: token("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", 6, "USDC"),
+        }
+    }
+
+    pub(crate) fn into_message(self) -> TokenPair
+        ensures { result ≡ specs.pair self }
+    {
+        TokenPair {
+            base_token: Some(self.base.into_message()),
+            quote_token: Some(self.quote.into_message()),
+            unknown_fields: Vec::new(),
+        }
+    }
+}
+
+/// What the generated `Cluster::number` gives, which promises nothing.
+pub(crate) fn number(cluster: Cluster) -> i32
+    ensures { result ≡ specs.number cluster }
+{
+    match cluster {
+        Cluster::CLUSTER_UNSPECIFIED => 0,
+        Cluster::CLUSTER_MAINNET => 1,
+        Cluster::CLUSTER_DEVNET => 2,
+    }
+}
+
+fn are_sound(levels: &[Level]) -> bool
+    ensures { result ≡ specs.are_sound levels.now }
+{
+    for &level in levels {
+        if level.volume == 0 || level.price == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn into_messages(levels: &[Level]) -> Vec<PriceLevel>
+    ensures { result ≡ map specs.level levels.now }
+{
+    let mut messages = Vec::new();
+    for &level in levels {
+        messages.push(PriceLevel {
+            volume: Some(level.volume),
+            price: Some(level.price),
+            unknown_fields: Vec::new(),
+        });
+    }
+    messages
+}
+
+impl Draft {
+    /// Checks the levels, and makes a quote that says just what the draft says. `timestamp` is in microseconds since
+    /// 1970, as [`crate::now_micros`] gives it.
+    pub fn build(self, timestamp: u64) -> Result<Quote, BadDraft>
+        ensures {
+            elim result [
+              | Ok quote ↦ specs.IsSound self × (quote.message ≡ specs.message self timestamp)
+              | Err _ ↦ ¬ specs.IsSound self
+            ]
+        }
+    {
+        if self.bids.is_empty() && self.asks.is_empty() {
+            return Err(BadDraft::NoLevel);
+        }
+        if !are_sound(&self.bids) || !are_sound(&self.asks) {
+            return Err(BadDraft::ZeroLevel);
+        }
+        let bid_levels = into_messages(&self.bids);
+        let ask_levels = into_messages(&self.asks);
+        let message = MarketMakerQuote {
+            timestamp: Some(timestamp),
+            sequence_number: Some(self.sequence_number),
+            quote_expiry_time: Some(self.expiry_secs),
+            maker_id: Some(self.maker_id),
+            maker_address: Some(self.maker_address),
+            lot_size_base: Some(self.lot_size_base),
+            cluster: Some(number(self.cluster)),
+            token_pair: Some(self.pair.into_message()),
+            bid_levels,
+            ask_levels,
+            unknown_fields: Vec::new(),
+        };
+        Ok(Quote { message })
+    }
+}

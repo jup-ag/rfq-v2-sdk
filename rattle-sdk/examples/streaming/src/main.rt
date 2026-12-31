@@ -1,0 +1,212 @@
+//! Quotes SOL/USDC at two fixed prices, and prints what the server says.
+//!
+//!     streaming BID ASK VOLUME
+//!
+//! The prices are in millionths of a USDC for one SOL, and the volume of each is in lamports. `RFQ_ENDPOINT`, `MM_MAKER_ID`,
+//! `MM_MAKER_ADDRESS` and `MM_AUTH_TOKEN` come from the environment.
+//!
+//! It has no key and signs nothing, so each swap on its quotes fails.
+
+#![targets("x86_64-linux")]
+
+use async_kit::{Either, select};
+use market_maker::{Cluster, SwapMessageType, UpdateType};
+use rattle_async::{Handle, Runtime};
+use rfq_sdk::{
+    Client, Config, Draft, Error, Level, Pair, QuoteStream, SwapMessage, SwapStream, now_micros,
+};
+use std::string::String;
+use std::time::Duration;
+use std::vec::Vec;
+use std::{env, eprintln, format, println, process, vec};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const QUOTE_EVERY: Duration = Duration::from_secs(1);
+const EXPIRY_SECS: u64 = 30;
+/// If the server answers no quote for such a time, the connection is dead.
+const SILENCE: Duration = Duration::from_secs(30);
+/// After such a time without a word on the swap stream, the server gets a ping.
+const QUIET: Duration = Duration::from_secs(10);
+/// If it is still quiet after so many pings in a row, the connection is dead.
+const PINGS: u32 = 2;
+
+#[derive(Drop)]
+struct Maker {
+    id: String,
+    address: String,
+    bid: Level,
+    ask: Level,
+}
+
+#[partial]
+#[unconfined]
+fn variable(name: &str) -> Result<String, String> {
+    match env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => Err(format!("{name} has to be set")),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn settings() -> Result<(Config, Maker), String> {
+    let numbers: Option<Vec<u64>> = env::args().skip(1).map(|it| it.parse().ok()).collect();
+    let Some(&[bid, ask, volume]) = numbers.as_deref() else {
+        return Err(String::from("usage: streaming BID ASK VOLUME"));
+    };
+    if bid >= ask {
+        return Err(String::from(
+            "BID has to be below ASK, or anyone can buy from you and sell back at a profit",
+        ));
+    }
+    let config = Config {
+        endpoint: variable("RFQ_ENDPOINT")?,
+        auth_token: variable("MM_AUTH_TOKEN")?,
+        timeout: TIMEOUT,
+    };
+    let maker = Maker {
+        id: variable("MM_MAKER_ID")?,
+        address: variable("MM_MAKER_ADDRESS")?,
+        bid: Level { volume, price: bid },
+        ask: Level { volume, price: ask },
+    };
+    Ok((config, maker))
+}
+
+/// Sends a quote each second. If the stream takes no more, it just ends, since [`print_updates`] says why.
+#[partial]
+#[unconfined]
+async fn send_quotes(
+    handle: &Handle,
+    quotes: &QuoteStream,
+    maker: &Maker,
+    last: u64,
+) -> Result<(), String> {
+    let mut ticks = handle.interval(QUOTE_EVERY);
+    for sequence_number in (last..=u64::MAX).skip(1) {
+        let draft = Draft {
+            maker_id: maker.id.clone(),
+            maker_address: maker.address.clone(),
+            sequence_number,
+            cluster: Cluster::CLUSTER_MAINNET,
+            pair: Pair::sol_usdc(),
+            lot_size_base: 1000,
+            expiry_secs: EXPIRY_SECS,
+            bids: vec![maker.bid],
+            asks: vec![maker.ask],
+        };
+        let quote = draft
+            .build(now_micros())
+            .map_err(|error| format!("this makes no quote: {error:?}"))?;
+        if quotes.send(quote).await.is_err() {
+            return Ok(());
+        }
+        ticks.tick().await;
+    }
+    Err(String::from("there is no sequence number left"))
+}
+
+/// Gives the reason why the stream is over.
+#[partial]
+#[unconfined]
+async fn print_updates(handle: &Handle, quotes: &QuoteStream) -> String {
+    loop {
+        match handle.timeout(SILENCE, quotes.next()).await {
+            Ok(Ok(Some(update))) => {
+                println!("quote: {:?} {:?}", update.update_type.and_then(UpdateType::from_number), update.status_message)
+            }
+            Ok(Ok(None)) => return String::from("the server ended the quote stream"),
+            Ok(Err(error)) => return format!("the quote stream broke off: {error}"),
+            Err(_) => return String::from("the server gave no answer to our quotes"),
+        }
+    }
+}
+
+/// Answers pings, and sends its own while the stream is quiet. Gives the reason why the stream is over.
+#[partial]
+#[unconfined]
+async fn answer_swaps(handle: &Handle, swaps: &SwapStream) -> String {
+    let mut pings = 0..PINGS;
+    loop {
+        // If a `send` fails, the next turn gets the reason.
+        let update = match handle.timeout(QUIET, swaps.next()).await {
+            Ok(Ok(Some(update))) => update,
+            Ok(Ok(None)) => return String::from("the server ended the swap stream"),
+            Ok(Err(error)) => return format!("the swap stream broke off: {error}"),
+            Err(_) => {
+                if pings.next().is_none() {
+                    return String::from("the server gave no answer to our pings");
+                }
+                let _ = swaps.send(SwapMessage::Ping).await;
+                continue;
+            }
+        };
+        pings = 0..PINGS;
+        match update.message_type.and_then(SwapMessageType::from_number) {
+            Some(SwapMessageType::SWAP_MESSAGE_TYPE_PING) => {
+                let _ = swaps.send(SwapMessage::Pong).await;
+            }
+            Some(SwapMessageType::SWAP_MESSAGE_TYPE_PONG) => {}
+            Some(SwapMessageType::SWAP_MESSAGE_TYPE_SWAP_AVAILABLE) => {
+                println!("swap: {:?} isn't signed, since this example has no key", update.swap_uuid)
+            }
+            kind => println!("swap: {kind:?} {:?} {:?}", update.swap_uuid, update.status_message),
+        }
+    }
+}
+
+/// Gives the reason why it is over.
+#[partial]
+#[unconfined]
+async fn trade(handle: Handle, config: Config, maker: Maker) -> Result<String, Error> {
+    let client = Client::connect(&handle, config).await?;
+    let last = client.get_last_sequence_number(&maker.id).await?;
+    println!("the last sequence number is {last}");
+    let books = client
+        .get_all_orderbooks(Some(Cluster::CLUSTER_MAINNET))
+        .await?;
+    println!("there are {} order books", books.orderbooks.len());
+    println!("there are {} quotes for this pair", client.get_quotes(Pair::sol_usdc()).await?.len());
+
+    let quotes = client.stream_quotes().await?;
+    let swaps = client.stream_swap().await?;
+    let quoting = async {
+        match select(
+            send_quotes(&handle, &quotes, &maker, last),
+            print_updates(&handle, &quotes),
+        )
+        .await {
+            Either::First(Ok(())) => print_updates(&handle, &quotes).await,
+            Either::First(Err(reason)) | Either::Second(reason) => reason,
+        }
+    };
+    match select(quoting, answer_swaps(&handle, &swaps)).await {
+        Either::First(reason) | Either::Second(reason) => Ok(reason),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run() -> String {
+    let (config, maker) = match settings() {
+        Ok(settings) => settings,
+        Err(problem) => return problem,
+    };
+    let runtime = match Runtime::new(1) {
+        Ok(runtime) => runtime,
+        Err(error) => return format!("can't start the runtime: {error}"),
+    };
+    match runtime.run(trade(runtime.handle().clone(), config, maker)) {
+        Ok(Ok(reason)) => reason,
+        Ok(Err(error)) => format!("{error}"),
+        Err(_) => String::from("the runtime stopped"),
+    }
+}
+
+/// It quotes until something goes wrong, so it always ends with status 1.
+#[partial]
+#[unconfined]
+fn main() {
+    eprintln!("stopped: {}", run());
+    process::exit(1)
+}

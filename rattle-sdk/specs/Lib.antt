@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use Bool, List, Some, [], length, ltb, true, ℕ, ℤ, ◌&&◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌
+from Rattle.market_maker.types use
+    CLUSTER_DEVNET, CLUSTER_MAINNET, CLUSTER_UNSPECIFIED, Cluster, MarketMakerQuote, PriceLevel, TokenPair,
+    Token as TokenMessage
+from RattleIntegers.Integer use pos
+from std.List use map
+use Rattle.rfq_sdk.types as types
+
+-- ---- What a draft says, as the message that goes to the server. Each field that proto2 calls `required` is there.
+
+abbrev pub token : types.quote-Token → TokenMessage
+token it = record {
+    address = Some it.address; decimals = Some it.decimals; symbol = Some it.symbol; owner = Some it.owner;
+    unknown_fields = []
+}
+
+abbrev pub pair : types.quote-Pair → TokenPair
+pair it = record { base_token = Some (token it.base); quote_token = Some (token it.quote); unknown_fields = [] }
+
+abbrev pub level : types.quote-Level → PriceLevel
+level it = record { volume = Some it.volume; price = Some it.price; unknown_fields = [] }
+
+-- As in protos/market_maker.proto.
+abbrev pub number : Cluster → ℤ
+number CLUSTER_UNSPECIFIED = pos 0
+number CLUSTER_MAINNET = pos 1
+number CLUSTER_DEVNET = pos 2
+
+abbrev pub message : types.quote-Draft → (timestamp : ℕ) → MarketMakerQuote
+message it timestamp = record {
+    timestamp = Some timestamp;
+    sequence_number = Some it.sequence_number;
+    quote_expiry_time = Some it.expiry_secs;
+    maker_id = Some it.maker_id;
+    maker_address = Some it.maker_address;
+    lot_size_base = Some it.lot_size_base;
+    cluster = Some (number it.cluster);
+    token_pair = Some (pair it.pair);
+    bid_levels = map level it.bids;
+    ask_levels = map level it.asks;
+    unknown_fields = []
+}
+
+-- ---- Which drafts make a quote
+
+abbrev pub are_sound : List types.quote-Level → Bool
+are_sound [] = true
+are_sound (level ∷ rest) = (ltb 0 level.volume && ltb 0 level.price) && are_sound rest
+
+abbrev pub IsSound : types.quote-Draft → Type 0
+IsSound it = (0 < length it.bids + length it.asks) × (are_sound it.bids ≡ true) × (are_sound it.asks ≡ true)
+
+abbrev pub IsQuote : MarketMakerQuote → Type 0
+IsQuote it = (draft : types.quote-Draft) × (timestamp : ℕ) × IsSound draft × (it ≡ message draft timestamp)

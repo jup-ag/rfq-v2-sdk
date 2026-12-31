@@ -1,0 +1,351 @@
+//! A connection to the server, and its calls.
+
+use crate::endpoint::{Endpoint, parse};
+use crate::quote::{Pair, Quote, number};
+use crate::socket::{Sleeper, dial};
+use market_maker::{
+    Cluster, GetAllOrderbooksRequest, GetAllOrderbooksResponse, GetQuotesRequest,
+    MarketMakerIngestionServiceClient, MarketMakerQuote, MarketMakerSwap, QuoteUpdate,
+    SequenceNumberRequest, SequenceNumberResponse, SwapMessageType, SwapUpdate,
+};
+use protobuf::service::{Closed, Talk};
+use rattle_async::Handle;
+use rattle_grpc::Status;
+use rattle_grpc::client::{Call, Channel, Client as Caller};
+use rattle_h2::client::{Requests, connect};
+use rattle_tls::Connector;
+use rattle_transport::Transport;
+use std::string::String;
+use std::time::Duration;
+use std::vec::Vec;
+use std::{fmt, format, io, write};
+
+/// Where the server is, and who asks. It has no `Debug`, so that the token doesn't end up in a log.
+#[derive(Drop)]
+pub struct Config {
+    /// `https://HOST` or `https://HOST:PORT`. With `http://`, anyone on the way can read all of it, also the token.
+    pub endpoint: String,
+    pub auth_token: String,
+    /// For connecting, and then for each call that isn't a stream.
+    pub timeout: Duration,
+}
+
+#[derive(Drop)]
+pub enum Error {
+    /// The endpoint isn't one that [`Config`] describes.
+    BadEndpoint,
+    /// The token is empty, or has characters that can't be sent.
+    BadToken,
+    /// There was no connection in time.
+    TimedOut,
+    Io(io::Error),
+    Tls(rattle_tls::Error),
+    /// The server speaks TLS, but not HTTP/2.
+    NoHttp2,
+    /// The server refused a call or ended it with an error, or the connection is lost.
+    Call(Status),
+    /// The server gave no last sequence number, for this reason.
+    NoSequenceNumber(String),
+    /// The stream takes nothing more. Its `next` says why.
+    Closed,
+}
+
+impl From<Status> for Error {
+    fn from(status: Status) -> Error {
+        Error::Call(status)
+    }
+}
+
+impl From<Closed> for Error {
+    fn from(_closed: Closed) -> Error {
+        Error::Closed
+    }
+}
+
+/// Text from the server is quoted, so that it can't pass for lines of a log.
+impl fmt::Display for Error {
+    #[partial]
+    #[unconfined]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::BadEndpoint => f.write_str(
+                "the endpoint has to be https://HOST or https://HOST:PORT",
+            ),
+            Error::BadToken => f.write_str(
+                "the auth token is empty or has characters that can't be sent",
+            ),
+            Error::TimedOut => f.write_str("there was no connection in time"),
+            Error::Io(error) => write!(f, "can't connect: {error}"),
+            Error::Tls(error) => write!(f, "can't connect: {error:?}"),
+            Error::NoHttp2 => f.write_str("can't connect: the server doesn't speak HTTP/2"),
+            Error::Call(status) => {
+                write!(f, "the call failed: {:?}, {:?}", status.code, String::from_utf8_lossy(&status.message))
+            }
+            Error::NoSequenceNumber(reason) =>
+                write!(f, "the server gave no sequence number: {reason:?}"),
+            Error::Closed => f.write_str("the stream takes nothing more"),
+        }
+    }
+}
+
+type Service = MarketMakerIngestionServiceClient<Caller<Channel<Sleeper>>>;
+
+/// A connection to the server. It ends once this and its streams are dropped.
+#[derive(Drop)]
+pub struct Client {
+    /// For the calls with one answer, which have a time limit.
+    calls: Service,
+    streams: Service,
+    auth_token: String,
+}
+
+impl Client {
+    /// Connects, and lets the connection run on the runtime of `handle`.
+    #[partial]
+    #[unconfined]
+    pub async fn connect(handle: &Handle, config: Config) -> Result<Client, Error> {
+        let Config {
+            endpoint,
+            auth_token,
+            timeout,
+        } = config;
+        let Some(endpoint) = parse(&endpoint) else {
+            return Err(Error::BadEndpoint);
+        };
+        let requests = match handle.timeout(timeout, open(handle, endpoint)).await {
+            Ok(opened) => opened?,
+            Err(_) => return Err(Error::TimedOut),
+        };
+        let channel = Channel::new(
+            requests,
+            Sleeper(handle.clone()),
+            String::from(endpoint.authority),
+        );
+        let channel = if endpoint.secure {
+            channel.secure()
+        } else {
+            channel
+        };
+        let mut calls = Caller::new(channel.clone()).with_time(timeout);
+        let mut streams = Caller::new(channel);
+        let token = auth_token.as_bytes();
+        if token.is_empty()
+            || !calls.add(b"x-api-key", token)
+            || !streams.add(b"x-api-key", token)
+        {
+            return Err(Error::BadToken);
+        }
+        Ok(Client {
+            calls: MarketMakerIngestionServiceClient { caller: calls },
+            streams: MarketMakerIngestionServiceClient { caller: streams },
+            auth_token,
+        })
+    }
+
+    /// The last sequence number that the server has of this maker. The next quote takes the one after it.
+    #[partial]
+    #[unconfined]
+    pub async fn get_last_sequence_number(&self, maker_id: &str) -> Result<u64, Error> {
+        let request = SequenceNumberRequest {
+            maker_id: Some(String::from(maker_id)),
+            auth_token: Some(self.auth_token.clone()),
+            unknown_fields: Vec::new(),
+        };
+        last_number(self.calls.get_last_sequence_number(&request).await?)
+    }
+
+    /// All order books of a cluster, or of every cluster for `None`.
+    #[partial]
+    #[unconfined]
+    pub async fn get_all_orderbooks(
+        &self,
+        cluster: Option<Cluster>,
+    ) -> Result<GetAllOrderbooksResponse, Error> {
+        let cluster = match cluster {
+            Some(cluster) => Some(number(cluster)),
+            None => None,
+        };
+        let request = GetAllOrderbooksRequest {
+            cluster,
+            unknown_fields: Vec::new(),
+        };
+        Ok(self.calls.get_all_orderbooks(&request).await?)
+    }
+
+    /// The quotes that the server has for a pair.
+    #[partial]
+    #[unconfined]
+    pub async fn get_quotes(&self, pair: Pair) -> Result<Vec<MarketMakerQuote>, Error> {
+        let request = GetQuotesRequest {
+            token_pair: Some(pair.into_message()),
+            auth_token: Some(self.auth_token.clone()),
+            unknown_fields: Vec::new(),
+        };
+        Ok(self.calls.get_quotes(&request).await?.quotes)
+    }
+
+    /// Opens the stream that takes quotes. A token that the server refuses shows in the first [`QuoteStream::next`].
+    #[partial]
+    #[unconfined]
+    pub async fn stream_quotes(&self) -> Result<QuoteStream, Error> {
+        Ok(QuoteStream(self.streams.stream_quotes().await?))
+    }
+
+    /// Opens the stream that brings swaps to sign. A token that the server refuses shows in the first
+    /// [`SwapStream::next`].
+    #[partial]
+    #[unconfined]
+    pub async fn stream_swap(&self) -> Result<SwapStream, Error> {
+        Ok(SwapStream(self.streams.stream_swap().await?))
+    }
+}
+
+/// Quotes go out, and what the server says of them comes in. Dropping it cancels the stream.
+#[derive(Drop)]
+pub struct QuoteStream(Talk<Call, MarketMakerQuote, QuoteUpdate>);
+
+impl QuoteStream {
+    /// Sends a quote, and waits while the server has no room for it. If that fails, [`QuoteStream::next`] says why.
+    #[partial]
+    #[unconfined]
+    pub async fn send(&self, quote: Quote) -> Result<(), Error> {
+        Ok(self.0.send(&quote.message).await?)
+    }
+
+    /// The next update, or `None` once the server has ended the stream. It can run beside a `send`, and nothing is lost if
+    /// it is dropped before it is ready.
+    #[partial]
+    #[unconfined]
+    pub async fn next(&self) -> Result<Option<QuoteUpdate>, Error> {
+        Ok(self.0.next().await?)
+    }
+}
+
+/// What a maker can say on the swap stream.
+#[derive(Drop)]
+pub enum SwapMessage {
+    Ping,
+    /// The answer to a ping.
+    Pong,
+    /// A swap that the maker has signed. This library doesn't sign, and doesn't look at what was signed.
+    Submit {
+        swap_uuid: String,
+        signed_transaction: String,
+    },
+}
+
+impl SwapMessage {
+    fn into_message(self) -> MarketMakerSwap {
+        let (message_type, swap_uuid, signed_transaction) = match self {
+            SwapMessage::Ping => (
+                SwapMessageType::SWAP_MESSAGE_TYPE_PING,
+                String::new(),
+                String::new(),
+            ),
+            SwapMessage::Pong => (
+                SwapMessageType::SWAP_MESSAGE_TYPE_PONG,
+                String::new(),
+                String::new(),
+            ),
+            SwapMessage::Submit {
+                swap_uuid,
+                signed_transaction,
+            } => {
+                (
+                    SwapMessageType::SWAP_MESSAGE_TYPE_SWAP_SUBMIT,
+                    swap_uuid,
+                    signed_transaction,
+                )
+            }
+        };
+        // The server requires all three, also of a ping.
+        MarketMakerSwap {
+            message_type: Some(message_type.number()),
+            swap_uuid: Some(swap_uuid),
+            signed_transaction: Some(signed_transaction),
+            unknown_fields: Vec::new(),
+        }
+    }
+}
+
+/// Swaps to sign come in, and signed ones go out. Dropping it cancels the stream.
+#[derive(Drop)]
+pub struct SwapStream(Talk<Call, MarketMakerSwap, SwapUpdate>);
+
+impl SwapStream {
+    /// Sends a message, and waits while the server has no room for it. If that fails, [`SwapStream::next`] says why.
+    #[partial]
+    #[unconfined]
+    pub async fn send(&self, message: SwapMessage) -> Result<(), Error> {
+        Ok(self.0.send(&message.into_message()).await?)
+    }
+
+    /// The next update, or `None` once the server has ended the stream. It can run beside a `send`, and nothing is lost if
+    /// it is dropped before it is ready.
+    #[partial]
+    #[unconfined]
+    pub async fn next(&self) -> Result<Option<SwapUpdate>, Error> {
+        Ok(self.0.next().await?)
+    }
+}
+
+/// The number counts only if the server says that it has one.
+fn last_number(response: SequenceNumberResponse) -> Result<u64, Error>
+    ensures {
+        (last : ℕ) → result ≡ Ok last
+        → (response.success ≡ Some true) × (response.last_sequence_number ≡ Some last)
+    }
+{
+    match (response.success, response.last_sequence_number) {
+        (Some(true), Some(last)) => Ok(last),
+        _ => Err(Error::NoSequenceNumber(response.message.unwrap_or(String::new()))),
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn open(handle: &Handle, endpoint: Endpoint<'_>) -> Result<Requests, Error> {
+    let socket = dial(handle, format!("{}:{}", endpoint.host, endpoint.port))
+        .await
+        .map_err(Error::Io)?;
+    if !endpoint.secure {
+        return Ok(run(handle, socket));
+    }
+    let connector = Connector::new(&[], &[], &[], &[b"h2"]).map_err(Error::Tls)?;
+    let stream = connector
+        .connect(endpoint.host, socket)
+        .await
+        .map_err(Error::Tls)?;
+    if stream.protocol() != b"h2" {
+        return Err(Error::NoHttp2);
+    }
+    Ok(run(handle, stream))
+}
+
+/// Moves the connection's bytes in a task, which ends by itself once nothing uses the connection.
+#[partial]
+#[unconfined]
+fn run<T: Transport + Drop + Send + 'static>(handle: &Handle, transport: T) -> Requests {
+    let (requests, connection) = connect(transport);
+    let _running = handle.spawn(connection.run());
+    requests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SwapMessage;
+    use std::string::String;
+
+    #[test]
+    fn a_signed_swap_keeps_its_parts() {
+        let (swap_uuid, signed_transaction) = (String::from("swap-1"), String::from("AAAA"));
+        let message = SwapMessage::Submit {
+            swap_uuid,
+            signed_transaction,
+        }
+        .into_message();
+        assert!(message.message_type == Some(4));
+        assert!(message.swap_uuid.as_deref() == Some("swap-1"));
+        assert!(message.signed_transaction.as_deref() == Some("AAAA"));
+    }
+}
